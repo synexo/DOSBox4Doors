@@ -19,3 +19,15 @@ dosbox_LDADD = cpu/libcpu.a debug/libdebug.a dos/libdos.a fpu/libfpu.a  hardware
 EXTRA_DIST = winres.rc dosbox.ico
 
 
+
+# DOSBox4Doors: the same binary is the door server when called dosbox4doors.
+all-local: dosbox$(EXEEXT)
+	ln -sf dosbox$(EXEEXT) dosbox4doors
+
+install-exec-hook:
+	cd $(DESTDIR)$(bindir) && ln -sf dosbox$(EXEEXT) dosbox4doors
+
+uninstall-hook:
+	rm -f $(DESTDIR)$(bindir)/dosbox4doors
+
+CLEANFILES = dosbox4doors

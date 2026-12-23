@@ -41,3 +41,5 @@ Makefile
 /test/work/
 *.zip
 *.cap
+__pycache__/
+/src/dosbox4doors

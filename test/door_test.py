@@ -82,6 +82,12 @@ def main():
         for f in ["DOOR.SYS", "DORINFO1.DEF", "DOORFILE.SR", "CHAIN.TXT", "DOOR32.SYS", "CALLINFO.BBS",
                   "SFDOORS.DAT", "TRIBBS.SYS"]:
             got = normalize(open(n1 + "/BBS/" + f, newline="").read())
+            # seconds since midnight at logon
+            lines = got.split("\r\n")
+            for i in {"CHAIN.TXT": [23], "SFDOORS.DAT": [7, 14]}.get(f, []):
+                if i < len(lines) and lines[i].isdigit():
+                    lines[i] = "{SECONDS}"
+            got = "\r\n".join(lines)
             gp = os.path.join(GOLDEN, f)
             if update or not os.path.exists(gp):
                 open(gp, "w", newline="").write(got)

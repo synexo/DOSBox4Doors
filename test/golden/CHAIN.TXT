@@ -21,7 +21,7 @@ NODE.LOG
 1
 Test BBS
 Test Sysop
-16994
+{SECONDS}
 0
 0
 0

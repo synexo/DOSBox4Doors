@@ -1,32 +1,58 @@
 # Project context
 
-Fork of **DOSBox 0.74-3** (GPLv2+) for running BBS doors on Linux:
+**DOSBox4Doors**: a DOS door game server for Linux, built as a fork of
+**DOSBox 0.74-3** (GPLv2+). Public, general-purpose project: nothing in code,
+defaults, examples or tests may assume a particular BBS package, site, door
+collection or layout. Tests use only programs written for this project
+(`test/dos/`), never third-party doors.
 
-- **Telnet console:** the emulated text-mode screen is served over TCP on
-  127.0.0.1 (CP437 → UTF-8, ANSI colors), and keyboard input is injected as
-  real scancodes.
-- **FOSSIL driver** (`[fossil]`): INT 14h FSC-0015 rev 5 on top of the
-  emulated COM ports; replaces BNU/X00.
-- **SHARE** (`[dos] share=true`): sharing modes and INT 21h 5Ch locks backed
-  by Linux OFD locks, so several DOSBox processes (BBS nodes) can share
-  files; replaces SHARE.EXE/FAKESHAR.COM.
+One binary: called as `dosbox4doors COMMAND` (or `dosbox -doors COMMAND`) it
+is the server and sysop tools (`init serve sniff new setup test check who
+attach kick replace`); otherwise it is plain DOSBox. The server forks and
+execs one DOSBox process per caller (a node). Foundations, also usable alone:
 
-Linux/POSIX only. Full architecture and porting notes: `README.md` ("How it
-works", "FOSSIL driver", "SHARE and file locking", "Porting guide").
+- **Telnet console:** the emulated text-mode screen over TCP/Unix socket
+  (CP437 → UTF-8 or raw CP437), keyboard as real scancodes. Sysop client
+  (newest wins) plus, in console-mode doors, the caller via the caller link.
+- **FOSSIL driver** (`[fossil]`): INT 14h FSC-0015 rev 5 on the emulated COM
+  ports; replaces BNU/X00.
+- **SHARE** (`[dos] share=true`): sharing modes and 5Ch locks backed by Linux
+  OFD locks, so nodes can share files.
+
+Linux/POSIX only. Sysop docs and architecture: `README.md`. The design plan
+this was built from is the user's `MULTIUSERDOSBOX.md` (not in the repo).
 
 ## Where our changes are
 
 - `git diff upstream-0.74-3` shows **everything** we changed. Start here.
-- Feature code: `src/hardware/telnetconsole.cpp`, `src/hardware/fossil.cpp`,
-  `src/dos/dos_share.cpp` + `include/dos_share.h`
+- Door server (no DOSBox APIs): `src/misc/doorserver.cpp` (entry hook,
+  commands, listeners, rlogin/telnet children, IPX relay), `doorconf.cpp`
+  (configs, `check`, field mapping, ACL layers, user numbers), `doornode.cpp`
+  (sessions, locks, C: tree, RUN.BAT, overlay, cleanup, status),
+  `dropfiles.cpp`, `textreplace.cpp`, `telnetcodec.cpp`, `doorutil.cpp`;
+  headers `include/doorserver.h`, `doorsession.h`, `textreplace.h`,
+  `telnetcodec.h`.
+- Node side: `src/misc/callerlink.cpp` + `include/callerlink.h` (`[doornode]`
+  section: caller I/O, telnet, profiles, stream replacement, limits, last
+  screen), `src/hardware/serialport/doorlink.{h,cpp}` (serial type below the
+  UART), `src/dos/drive_cache_sync.cpp`, `src/dos/dos_acl.cpp` +
+  `include/dos_acl.h`, `src/hardware/telnetconsole.cpp`,
+  `src/hardware/fossil.cpp`, `src/dos/dos_share.cpp` + `include/dos_share.h`.
 - Upstream hooks (keep minimal; full table in README "Upstream integration
   points"):
-  - `src/hardware/Makefile.am`, `src/dos/Makefile.am`: new files
-  - `src/dosbox.cpp`: prototypes; `[telnetconsole]` and `[fossil]` sections
-    after `[serial]`; `share` property + `SHARE_Init` in `[dos]`
-  - `include/serialport.h`, `serialport.cpp`: `CSerial::speedup`
-  - `src/dos/dos.cpp` (5Ch), `dos_files.cpp` (error paths),
-    `drive_local.cpp` (open/create/unlink/rename/read/write/close)
+  - `src/gui/sdlmain.cpp`: `DOORSERVER_Main()` at the top of `main()`
+  - `src/Makefile.am` (dosbox4doors link), `src/misc/Makefile.am`,
+    `src/dos/Makefile.am`, `src/hardware/Makefile.am`,
+    `src/hardware/serialport/Makefile.am`: new files
+  - `src/dosbox.cpp`: prototypes; `[doornode]` before `[serial]`; `doorlink`
+    serial type; `[telnetconsole]` (with `socket`) and `[fossil]` after
+    `[serial]`; `share` + `SHARE_Init` in `[dos]`
+  - `serialport.cpp`: `CDoorLink`, `CSerial::speedup` (+ `serialport.h`)
+  - `include/dos_system.h`, `drive_cache.cpp`: `SyncDir` calls
+  - `drive_local.cpp`: SHARE and ACL hooks; `dos.cpp` (5Ch), `dos_files.cpp`
+    (error paths)
+  - `programs.cpp` (CONFIG refuses changes in secure mode), `ipx.cpp`
+    (IPXNET refused in secure mode)
   - Upstream bug fixes in `nullmodem.cpp` (inhsocket rx state, DCD) and
     `misc_util.cpp` (flush on socket close)
 - The rest of the tree is upstream DOSBox. Don't read or modify it unless a
@@ -35,11 +61,13 @@ works", "FOSSIL driver", "SHARE and file locking", "Porting guide").
 ## Rules
 
 - New features go in new files. Upstream files get only minimal hooks.
+- Never put third-party door files, names, paths or configs in the repo,
+  commits, tests or docs. Keep local door trees out (see `.gitignore`).
 - After changing any `Makefile.am` or `configure.ac`, run `./autogen.sh`.
 - Generated autotools files are not committed (see `.gitignore`), so a fresh
   clone always needs `./autogen.sh`.
 - After changing `src/` or `include/`, regenerate the standalone patch:
-  `git add -N src include && git diff upstream-0.74-3 -- src/ include/ > patches/dosbox-0.74-3-telnetconsole.patch`
+  `git add -N src include && git diff upstream-0.74-3 -- src/ include/ > patches/dosbox-0.74-3-dosbox4doors.patch`
 - Update README.md (docs, integration table) and this file (decisions, TODO)
   with every behavior change.
 
@@ -72,7 +100,15 @@ nasm only for rebuilding `test/dos/*.COM`.
 Expect a Z:\ directory listing. For interactive testing use
 `socat -,raw,echo=0,escape=0x1d TCP:127.0.0.1:2323` (Ctrl-] detaches).
 
-FOSSIL and SHARE (each prints PASS/FAIL; see README "Tests"):
+Everything (about ten minutes; each test prints PASS/FAIL, see README
+"Tests"): `sh test/run_all.sh` (`SLOW=0` skips the 1-minute idle test).
+Door server tests use `test/d4dlib.py` (temporary roots, free ports,
+`Conn.rlogin`, `Checks`): `door_test` `server_test` `link_test`
+`console_test` `multi_test` `acl_test` `admin_test`. Golden drop files in
+`test/golden/` (dates, times and seconds normalized; `UPDATE_GOLDEN=1`
+rewrites them).
+
+FOSSIL and SHARE alone:
 
     python3 test/fossil_test.py            # functional, via inherited socket
     python3 test/fossil_test.py blast      # throughput
@@ -81,6 +117,43 @@ FOSSIL and SHARE (each prints PASS/FAIL; see README "Tests"):
     python3 test/share_test.py count       # 2 x 500 locked increments = 1000
 
 ## Design decisions (don't "fix" these without discussion)
+
+Door server:
+
+- One process per node: fork + exec of the same binary. Node (run/lock/node.N)
+  and door-node (run/lock/DIR.N) `flock` locks are taken before exec and
+  inherited, so they live exactly as long as the node. A crashed server's
+  nodes keep running; the restarted server adopts them (session file + held
+  lock) and cleans up the rest.
+- The server never starts SDL or emulation; `DOORSERVER_Main` runs before
+  SDL in `main()`.
+- Node config = `run/default.cfg` + optional `config/dosbox.cfg` +
+  `run/nodeN/node.cfg` (`[doornode]`, serial1=doorlink in fossil mode,
+  `[autoexec]` mount C:, `config -securemode`, `CALL C:\BBS\RUN.BAT`).
+- Private C: of symlinks: `C:\DOORS\DIR` -> doors/dir (and `link=`),
+  `C:\BBS\NODEn` -> run/drop/DIR/n. All drop formats written always.
+- rlogin: no layout is a default; the listener stays closed until %user%
+  and %door% are mapped. The client-user field is never logged unless
+  mapped to %user%. Never send the 0x80 window-size request.
+- `[rlogin]` uses `profile=` for the terminal profile because `terminal=` is
+  the handshake field template; doors and `[telnet]` use `terminal=`.
+- Caller link sits below the UART (`doorlink`): FOSSIL and direct-UART doors
+  both work. DTR from the door is ignored (hangup is the server's job).
+  Console mode: hangup ends the node at once; fossil mode: `hangupgrace`.
+- Text replacement: trailing `*` stops at a gap of two spaces (keeps box
+  borders); hold back at most 30 ms; pause during Zmodem.
+- ACL: longest prefix wins, later layers replace earlier rules at or below
+  their paths, ancestors of a granted path are readable, `none` = not found
+  and hidden. Checked against DOSBox's path and the host realpath().
+- Directory cache: `SyncDir` compares the host directory mtime before using
+  a cached listing (other nodes change files).
+- Lockdown: `CONFIG` setting changes and `IPXNET` refused in secure mode
+  (upstream allowed `CONFIG -set`, which can open host ports).
+- User numbers: line number in `data/USERS.LST` (created on demand, flock).
+- When a design choice trades sysop simplicity against effort, choose sysop
+  simplicity.
+
+Telnet console:
 
 - Screen scraping of B800/B000 plus the BIOS Data Area, not CTTY/serial.
 - Scancode injection via `KEYBOARD_AddKey`, not BIOS keyboard-buffer stuffing.
@@ -118,6 +191,12 @@ SHARE:
 - Delete/rename of a file open anywhere fails (05h), as with real SHARE.
 
 ## Known limitations / TODO
+
+- Door server open items: binary drop files (EXITINFO.BBS, PCBOARD.SYS,
+  USERS.SYS), node-status files, inter-node messaging devices / INT 2Fh API,
+  server notices, per-user file, nightly maintenance, `replacemode=screen`,
+  host-level ACL enforcement, SIGHUP doesn't change listeners, telnet
+  passwords, contributed door configs and rlogin layouts in `examples/`.
 
 - Text modes 0–3 and 7 only; graphics shows a placeholder.
 - US layout symbol mapping; DOS Caps Lock inverts case.

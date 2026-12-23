@@ -278,10 +278,10 @@ static void ApplyRlogin(const IniSection& s, const std::string& file, RloginCfg&
 		}
 		else if (e.key == "handshaketimeout") GetInt(e, file, 1, 600, r.handshaketimeout, errs);
 		else if (e.key == "door") r.door = Upper(e.value);
-		else if (e.key == "terminal") {
+		else if (e.key == "profile") {
 			std::string v = Lower(e.value);
 			if (v != "auto" && v != "ansi" && v != "utf8")
-				errs.push_back(Format("%s: terminal must be auto, ansi or utf8", Where(file, e.line).c_str()));
+				errs.push_back(Format("%s: profile must be auto, ansi or utf8", Where(file, e.line).c_str()));
 			r.terminal = v;
 		}
 		else Unknown(e, s, file, errs);

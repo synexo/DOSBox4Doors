@@ -26,9 +26,12 @@ def main():
         # ---- the usual layout, plus a second listener with another layout
         second = free_port()
         third = free_port()
+        fourth = free_port()
         r = Root(rlogin=f"clientuser=%user%\nserveruser=%door%\n\n[rlogin.bbs2]\nport={second}\n"
                         "clientuser=\nserveruser=%user% %node% %door%\nnodemode=given\n\n[rlogin.bbs3]\n"
-                        f"port={third}\nclientuser=%ignore%\nserveruser=%user%\nterminal=xtrn=%door%\n")
+                        f"port={third}\nclientuser=%ignore%\nserveruser=%user%\nterminal=xtrn=%door%\n\n"
+                        f"[rlogin.rx]\nport={fourth}\nclientuser=\n"
+                        "serveruser_regex=^([^;]+);([0-9]+);(\\w+)$\nserveruser_groups=user,node,door\n")
         roots.append(r)
         r.door("dt", "title=Multi Test\nrun=DOORTEST /M\nnodes=3\n", ["DOORTEST.COM"])
         r.door("one", "title=Single Test\nrun=DOORTEST /M\nnodes=1\n", ["DOORTEST.COM"], dirname="one")
@@ -81,6 +84,9 @@ def main():
         x = Conn.rlogin(third, "topsecretpw", "Kim", term="xtrn=dt/38400")
         t(x.wait("READY> ") and b"user=Kim" in x.buf, "listener bbs3: door in the terminal field")
         x.send("q"); x.wait("BYE")
+        rx = Conn.rlogin(fourth, "", "Lee Ray;3;dt")
+        t(rx.wait("READY> ") and b"node=3 user=Lee Ray" in rx.buf, "listener rx: regular expression with numbered groups")
+        rx.send("q"); rx.wait("BYE")
         time.sleep(0.5)
         logs = r.serverlog() + "".join(r.nodelog(i) for i in range(1, 6))
         for f in os.listdir(r.path("run")):

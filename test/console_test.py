@@ -11,7 +11,9 @@ from d4dlib import Root, Conn, Checks, wait_for, free_port, strip_ansi
 
 def main():
     t = Checks("console_test")
-    r = Root(rlogin="clientuser=%user%\nserveruser=%door%", bbs="sysop=Ms. Very Longname")
+    uport = free_port()
+    r = Root(rlogin=f"clientuser=%user%\nserveruser=%door%\n[rlogin.u8]\nport={uport}\nprofile=utf8",
+             bbs="sysop=Ms. Very Longname")
     ok = False
     try:
         r.door("dirdoor", "title=Dir\nio=console\nrun=DIR C:\\BBS\n", [])
@@ -53,6 +55,13 @@ def main():
         u = Conn.rlogin(r.rport, "Ugo", "con", term="xterm/38400")
         t(u.wait_text("Press keys"), "utf8 caller")
         t("\u2554\u2550\u2550" in u.buf.decode("utf-8", "replace"), "utf8: box drawing as UTF-8")
+        # profile=utf8 on a listener wins over an ansi terminal field
+        u.close()
+        wait_for(lambda: not r.nodes_running(), 10)
+        p8 = Conn.rlogin(uport, "Pia", "con", term="ansi/38400")
+        t(p8.wait_text("Press keys") and "\u2554\u2550\u2550" in p8.buf.decode("utf-8", "replace"),
+          "[rlogin.NAME] profile=utf8 overrides the terminal field")
+        u = p8
         # hangup in console mode exits at once
         n = len(r.nodes_running())
         u.close()
