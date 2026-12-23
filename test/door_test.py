@@ -4,7 +4,7 @@ drop files (golden files), the NODEn views, and cleanup after kill -9.
 
   python3 test/door_test.py
 """
-import os, re, signal, sys, time
+import os, struct, re, signal, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from d4dlib import Root, Conn, Checks, wait_for, ROOT
 
@@ -27,6 +27,7 @@ def main():
     try:
         # the smallest working form: two lines
         r.door("dt", "run=DOORTEST /M\nnodes=3\n", ["DOORTEST.COM"])
+        r.door("bn", "run=DOORTEST /M\nnodes=2\ndropfiles=all PCBOARD.SYS EXITINFO.BBS\n", ["DOORTEST.COM"])
         out = r.run("check").stdout.decode()
         t("DT" in out and "0 errors" in out, "check: a two-line door config is ok", out)
 
@@ -113,6 +114,30 @@ def main():
         t(c.wait("READY> "), "a caller with odd characters gets in")
         t(b"user=Carl Evil PATH Name" in c.buf, "user name sanitised (controls, % < > | removed)", c.buf[:60])
         c.send("q"); c.wait("BYE")
+        wait_for(lambda: not r.nodes_running(), 10)
+
+        # binary drop files, on request
+        t(not os.path.exists(r.path("run/drop/dt/1/PCBOARD.SYS")), "binary formats only when asked for")
+        bx = Conn.rlogin(r.rport, "Jo Binary", "bn")
+        by = Conn.rlogin(r.rport, "Second User", "bn")
+        t(bx.wait("READY> ") and by.wait("READY> "), "door with binary drop files starts")
+        own = os.path.join(r.path("run/node1/c/BBS"))
+        nd = 1 if b"Jo Binary" in open(own + "/DOOR.SYS", "rb").read() else 2
+        pcb = open(own + "/PCBOARD.SYS", "rb").read()
+        t(len(pcb) == 144, "PCBOARD.SYS is 144 bytes", len(pcb))
+        t(pcb[25:40] == b"JO".ljust(15) and pcb[84:109] == b"JO BINARY".ljust(25), "PCBOARD.SYS names", pcb[25:110])
+        t(pcb[111] == nd and pcb[125:126] == b"1" and pcb[11:12] == b"Y", "PCBOARD.SYS node (binary), COM port (digit), graphics")
+        tl = struct.unpack("<h", pcb[61:63])[0]
+        t(tl == 60 and struct.unpack("<h", pcb[109:111])[0] == 60, "PCBOARD.SYS time allowed and left", tl)
+        ex = open(own + "/EXITINFO.BBS", "rb").read()
+        t(len(ex) == 702, "EXITINFO.BBS is 702 bytes", len(ex))
+        t(struct.unpack("<H", ex[0:2])[0] == 38400, "EXITINFO.BBS baud rate")
+        ui = 2 + 168 + 71
+        t(ex[ui] == 9 and ex[ui + 1:ui + 10] == b"Jo Binary", "EXITINFO.BBS user name (Pascal string)", ex[ui:ui + 12])
+        t(struct.unpack("<h", ex[435:437])[0] == 60, "EXITINFO.BBS time limit")
+        t(ex[701] == 1 and ex[ui + 119] & 0x08, "EXITINFO.BBS ANSI flags")
+        t(b"Second User" in open(own + "/NODE%d/EXITINFO.BBS" % (3 - nd), "rb").read(), "NODEn view has the other caller's EXITINFO.BBS")
+        bx.send("q"); bx.wait("BYE"); by.send("q"); by.wait("BYE")
         ok = True
     finally:
         ok = t.done() and ok

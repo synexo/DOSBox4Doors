@@ -1151,6 +1151,8 @@ std::string NewDoorCfgText(const ServerCfg& srv, const std::string& name, const 
 	t += "#copydrop=DOOR.SYS\n";
 	t += "# Files to delete before start when nobody else is in this door:\n";
 	t += "#delete=INUSE.FLG\n";
+	t += "# Every text drop file is written; binary ones only on request:\n";
+	t += "#dropfiles=all PCBOARD.SYS EXITINFO.BBS\n";
 	t += "#cycles=3000\n";
 	return t;
 }

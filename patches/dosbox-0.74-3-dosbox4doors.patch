@@ -3874,10 +3874,10 @@ index 0000000..75b175b
 +}
 diff --git a/src/misc/doorconf.cpp b/src/misc/doorconf.cpp
 new file mode 100644
-index 0000000..a2e23ab
+index 0000000..2f22342
 --- /dev/null
 +++ b/src/misc/doorconf.cpp
-@@ -0,0 +1,1158 @@
+@@ -0,0 +1,1160 @@
 +/*
 + *  doorconf.cpp - DOSBox4Doors: config parser, door definitions, `check`
 + *
@@ -5031,6 +5031,8 @@ index 0000000..a2e23ab
 +	t += "#copydrop=DOOR.SYS\n";
 +	t += "# Files to delete before start when nobody else is in this door:\n";
 +	t += "#delete=INUSE.FLG\n";
++	t += "# Every text drop file is written; binary ones only on request:\n";
++	t += "#dropfiles=all PCBOARD.SYS EXITINFO.BBS\n";
 +	t += "#cycles=3000\n";
 +	return t;
 +}
@@ -7277,10 +7279,10 @@ index 0000000..ff80f6c
 +} /* namespace d4d */
 diff --git a/src/misc/dropfiles.cpp b/src/misc/dropfiles.cpp
 new file mode 100644
-index 0000000..e48e806
+index 0000000..c8974d5
 --- /dev/null
 +++ b/src/misc/dropfiles.cpp
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,552 @@
 +/*
 + *  dropfiles.cpp - DOSBox4Doors: BBS drop files
 + *
@@ -7307,6 +7309,7 @@ index 0000000..e48e806
 +#include <time.h>
 +#include <string.h>
 +#include <set>
++#include <algorithm>
 +
 +namespace d4d {
 +
@@ -7321,8 +7324,8 @@ index 0000000..e48e806
 +	"DOOR.SYS", "DORINFO1.DEF", "DORINFOX.DEF", "DOORFILE.SR", "CHAIN.TXT", "DOOR32.SYS",
 +	"CALLINFO.BBS", "SFDOORS.DAT", "TRIBBS.SYS", 0
 +};
-+const char* const kOptional[] = { "DOOR.SYS:31", 0 };
-+const char* const kLater[] = { "EXITINFO.BBS", "PCBOARD.SYS", "USERS.SYS", 0 };
++const char* const kOptional[] = { "DOOR.SYS:31", "PCBOARD.SYS", "EXITINFO.BBS", 0 };
++const char* const kLater[] = { "USERS.SYS", 0 };
 +
 +bool IsIn(const char* const* list, const std::string& n) {
 +	for (int i = 0; list[i]; i++) if (n == list[i]) return true;
@@ -7626,6 +7629,131 @@ index 0000000..e48e806
 +	return l.s;
 +}
 +
++/* ---- binary formats ----------------------------------------------------- */
++
++struct Bin {
++	std::string s;
++	void Raw(const std::string& v, size_t n, char pad = ' ') {
++		std::string x = v.substr(0, std::min(v.size(), n));
++		x.resize(n, pad);
++		s += x;
++	}
++	void Zero(size_t n) { s.append(n, '\0'); }
++	void B(int v) { s += (char)(v & 0xFF); }
++	void W(long v) { B((int)(v & 0xFF)); B((int)((v >> 8) & 0xFF)); }
++	void L(long v) { W(v & 0xFFFF); W((v >> 16) & 0xFFFF); }
++	/* Pascal string[n]: length byte, n characters (unused ones zero) */
++	void P(const std::string& v, size_t n) {
++		std::string x = v.substr(0, std::min(v.size(), n));
++		B((int)x.size());
++		Raw(x, n, '\0');
++	}
++};
++
++long Clamp16(long v) { return v < 0 ? 0 : v > 32767 ? 32767 : v; }
++
++/* PCBOARD.SYS, PCBoard 14.x/15.x layout (144 bytes, no high conferences).
++   Integers little-endian, node number binary, COM port an ASCII digit. */
++std::string PcboardSys(const Ctx& c) {
++	const DropInfo& in = c.in;
++	std::string first, last;
++	SplitName(in.user, first, last);
++	long tl = Clamp16(in.timelimit);
++	long mins = c.now.tm_hour * 60 + c.now.tm_min;
++	std::string speed = in.comport ? ToStr(in.baud > 99999 ? 38400 : in.baud) : "Local";
++	Bin b;
++	b.Raw(" 0", 2); b.Raw(" 0", 2); b.Raw(" 0", 2); b.Raw(" 0", 2);   /* display printer bell alarm */
++	b.Raw(" ", 1);                                  /* sysop flag */
++	b.Raw("-1", 2);                                 /* error corrected */
++	b.Raw(in.ansi ? "Y" : "N", 1);                  /* graphics */
++	b.Raw("U", 1);                                  /* node chat */
++	b.Raw(ToStr(in.baud > 99999 ? 38400 : in.baud), 5);  /* DTE speed */
++	b.Raw(speed, 5);                                /* connect speed */
++	b.W(in.usernum);                                /* user record */
++	b.Raw(Upper(first), 15);
++	b.Raw("", 12);                                  /* password */
++	b.W(mins);                                      /* logon, minutes since midnight */
++	b.W(0);                                         /* used today */
++	b.Raw(c.hhmm, 5);
++	b.W(tl);                                        /* time allowed */
++	b.W(9999);                                      /* download K */
++	b.B(0);                                         /* conference */
++	b.Zero(5); b.Zero(5);                           /* joined, scanned */
++	b.W(0); b.W(0);                                 /* conf add time, credit */
++	b.Raw("", 4);                                   /* language */
++	b.Raw(Upper(in.user), 25);
++	b.W(tl);                                        /* minutes remaining */
++	b.B(in.node);
++	b.Raw("00:00", 5);                              /* event time */
++	b.Raw(" 0", 2); b.Raw(" 0", 2);                 /* event active, slide */
++	b.Zero(4);                                      /* memorized message */
++	b.B('0' + (in.comport > 8 ? 0 : in.comport));   /* COM port */
++	b.Raw(" ", 1);
++	b.B(0);                                         /* 127: flags */
++	b.B(in.ansi ? 1 : 0);                           /* 128: use ANSI */
++	b.Raw(c.date.substr(0, 2) + "-" + c.date.substr(3, 2) + "-" + c.date.substr(6, 2), 8);  /* last event date */
++	b.W(0);                                         /* last event minute */
++	b.B(0); b.B(0); b.B(0);                         /* exited to DOS, event upcoming, stop uploads */
++	b.W(0);                                         /* conference (16 bit) */
++	return b.s;
++}
++
++/* EXITINFO.BBS, QuickBBS 2.75 layout with the RemoteAccess-era extension
++   up to ANSI_Capable (702 bytes), as other BBS software writes it. Pascal
++   strings, little-endian integers. */
++std::string ExitInfo(const Ctx& c) {
++	const DropInfo& in = c.in;
++	std::string date = c.date.substr(0, 2) + "-" + c.date.substr(3, 2) + "-" + c.date.substr(6, 2);
++	long sec = 50;
++	ParseInt(c.security, sec);
++	Bin b;
++	b.W(in.comport ? (in.baud > 65535 ? 38400 : in.baud) : 0);   /* BaudRate */
++	/* SysInfo */
++	b.L(1); b.P("", 35); b.P("", 35); b.Zero(92);
++	/* TimeLogInfo */
++	b.P(date, 8); b.Zero(48); b.Zero(14);
++	/* UserInfo */
++	b.P(in.user, 35);
++	b.P(c.location, 25);
++	b.B(0); b.B(0);                                 /* reserved, language */
++	b.L(0);                                         /* password CRC */
++	b.W(0); b.W(0);                                 /* password change, expiry */
++	b.L(0);                                         /* high message read */
++	b.B(0); b.B(0);                                 /* Attrib2, extra */
++	b.P(c.phone, 12); b.P(c.phone, 12);
++	b.P(c.hhmm, 5); b.P(date, 8);                   /* last call */
++	b.B(in.ansi ? 0x0E : 0x06);                     /* clear screen, more, ANSI */
++	b.L(0);                                         /* flags */
++	b.W(0); b.W(0); b.W(0); b.W(0);                 /* credit pending posted obsolete */
++	b.W(Clamp16(sec));
++	b.W(1);                                         /* times called */
++	b.W(0); b.W(0); b.W(0); b.W(0); b.W(0);         /* ups downs upK downK todayK */
++	b.W(0);                                         /* elapsed */
++	b.W(in.rows);                                   /* screen length */
++	b.W(0); b.W(0);                                 /* combined, alias */
++	b.L(0);                                         /* birthday */
++	/* rest of EXITINFO */
++	b.Zero(19);                                     /* EventInfo */
++	b.B(0); b.B(0);                                 /* netmail, echomail entered */
++	b.P(c.hhmm, 5); b.P(date, 8);                   /* login time and date */
++	b.W(Clamp16(in.timelimit));
++	b.L(c.secsMidnight);                            /* LoginSec */
++	b.L(0);                                         /* credit */
++	b.W(in.usernum > 0 ? in.usernum - 1 : 0);       /* record number */
++	b.W(0); b.W(0);                                 /* read thru, page times */
++	b.W(9999);                                      /* download limit */
++	b.B(0); b.B(0);                                 /* want chat, gosub level */
++	for (int i = 0; i < 20; i++) b.P("", 8);        /* gosub data */
++	b.P("", 8);                                     /* menu */
++	b.B(1); b.B(1); b.B(in.ansi ? 1 : 0); b.B(0);   /* clear screen, more, graphics, extern edit */
++	b.W(in.rows);
++	b.B(0);                                         /* MNP connect */
++	b.P("", 48);                                    /* chat reason */
++	b.B(0);                                         /* extern logoff */
++	b.B(in.ansi ? 1 : 0);                           /* ANSI capable */
++	return b.s;
++}
++
 +std::string Custom(const Ctx& c, const CustomDrop& cd) {
 +	const DropInfo& in = c.in;
 +	std::string first, last;
@@ -7690,6 +7818,8 @@ index 0000000..e48e806
 +		else if (f == "CHAIN.TXT") files.push_back(std::make_pair(f, ChainTxt(c)));
 +		else if (f == "DOOR32.SYS") files.push_back(std::make_pair(f, Door32(c)));
 +		else if (f == "CALLINFO.BBS") files.push_back(std::make_pair(f, Callinfo(c)));
++		else if (f == "PCBOARD.SYS") files.push_back(std::make_pair(f, PcboardSys(c)));
++		else if (f == "EXITINFO.BBS") files.push_back(std::make_pair(f, ExitInfo(c)));
 +		else if (f == "SFDOORS.DAT") files.push_back(std::make_pair(f, Sfdoors(c)));
 +		else if (f == "TRIBBS.SYS") files.push_back(std::make_pair(f, Tribbs(c)));
 +	}

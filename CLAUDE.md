@@ -152,6 +152,10 @@ Door server:
 - Lockdown: `CONFIG` setting changes and `IPXNET` refused in secure mode
   (upstream allowed `CONFIG -set`, which can open host ports).
 - User numbers: line number in `data/USERS.LST` (created on demand, flock).
+- Binary drop files (PCBOARD.SYS 144 bytes, PCBoard 14/15; EXITINFO.BBS
+  702 bytes, QuickBBS 2.75 + RA extension as Synchronet writes it) are
+  opt-in via `dropfiles=`: layouts vary by version and auto-detecting doors
+  might pick them over DOOR.SYS. PCBOARD.SYS: node binary, COM port ASCII.
 - When a design choice trades sysop simplicity against effort, choose sysop
   simplicity.
 
@@ -194,8 +198,7 @@ SHARE:
 
 ## Known limitations / TODO
 
-- Door server open items: binary drop files (EXITINFO.BBS, PCBOARD.SYS,
-  USERS.SYS), node-status files, inter-node messaging devices / INT 2Fh API,
+- Door server open items: USERS.SYS, node-status files, inter-node messaging devices / INT 2Fh API,
   server notices, per-user file, nightly maintenance, `replacemode=screen`,
   host-level ACL enforcement, SIGHUP doesn't change listeners, telnet
   passwords, contributed door configs and rlogin layouts in `examples/`.

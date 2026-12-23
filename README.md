@@ -307,7 +307,7 @@ nodes=4
 | `nodes` | 1 | Callers in this door at once. A full door refuses the next caller with a message. |
 | `copydrop` | | Drop files to copy into the door's directory before start, for doors that only look there. Only with `nodes=1`: with more, callers would overwrite each other's copy (point such a door at `C:\BBS\` in its setup instead, or `COPY` into `%DROP%` in `[batch]`). |
 | `delete` | | Files (wildcards allowed) to delete before start when nobody else is in this door, e.g. a stale "in use" flag. |
-| `dropfiles` | all | Which drop files to write, e.g. `all -CHAIN.TXT`, `DOOR.SYS DORINFO1.DEF`, `all DOOR.SYS:31`. |
+| `dropfiles` | all | Which drop files to write, e.g. `all -CHAIN.TXT`, `DOOR.SYS DORINFO1.DEF`, `all DOOR.SYS:31`, `all PCBOARD.SYS EXITINFO.BBS`. |
 | `[dropfile NAME.EXT]` | | A drop file of your own layout, one line per line, with `%user%`, `%first%`, `%last%`, `%realname%`, `%usernum%`, `%node%`, `%com%`, `%baud%`, `%timeleft%`, `%timeleftsec%`, `%security%`, `%bbs%`, `%sysop%`, `%location%`, `%phone%`, `%birthdate%`, `%door%`, `%title%`, `%date%`, `%time%`, `%dropdir%`, `%ansi%`, `%rows%`, `%cols%`. A line of just `""` is an empty line. |
 | `link` | | Other directories under `doors/` this door may see (a shared library, another door's data), as `C:\DOORS\OTHER\`. |
 | `mount` | | Extra drive: `mount=D /srv/cd/game` (drives D–Y, absolute host path). |
@@ -388,8 +388,17 @@ settings:
 | `SFDOORS.DAT` | Spitfire. |
 | `TRIBBS.SYS` | TriBBS. |
 
-`EXITINFO.BBS`, `PCBOARD.SYS` and `USERS.SYS` (binary formats) are not
-supported yet; a `[dropfile]` section covers other text formats.
+Two binary formats are written only when a door asks for them, because
+their layouts differ between BBS versions and some doors pick the first drop
+file they find:
+
+| File | Notes |
+|---|---|
+| `PCBOARD.SYS` | PCBoard 14/15 layout, 144 bytes (`dropfiles=all PCBOARD.SYS`). |
+| `EXITINFO.BBS` | QuickBBS/RemoteAccess layout, 702 bytes, as other BBS software writes it. Doors that read it also read `DORINFO1.DEF`, which `all` includes (`dropfiles=all EXITINFO.BBS`). |
+
+`USERS.SYS` (PCBoard's user record) isn't supported yet; a `[dropfile]`
+section covers other text formats.
 
 Values: the user name from the BBS (sanitized: control characters removed,
 CP437, at most 35 characters); the first and last name are split at the first
@@ -1258,7 +1267,7 @@ checks and PASS/FAIL.
 
 | Command | What it checks |
 |---|---|
-| `python3 test/door_test.py` | door configs and `check`, the private C: tree, RUN.BAT, every drop file against `test/golden/`, the `NODEn` views, `copydrop`, `delete`, cleanup after `kill -9` of a node |
+| `python3 test/door_test.py` | door configs and `check`, the private C: tree, RUN.BAT, every drop file against `test/golden/`, the binary `PCBOARD.SYS` and `EXITINFO.BBS` layouts, the `NODEn` views, `copydrop`, `delete`, cleanup after `kill -9` of a node |
 | `python3 test/server_test.py` | rlogin listener: no mapping → closed and logged, four listeners with different mappings (user/door, user+node+door in one field, door in the terminal field, a regular expression), three callers get three nodes, a full or single-node door refuses the next caller, unknown door, missing NULs, a given node out of range or busy, the client-user field never logged, handshake timeout, server stop ends all nodes, after a server crash the node keeps running and is adopted, `run/status` |
 | `python3 test/link_test.py` | caller link and stream replacement: matches split at every byte, `nocase`, `fit`/`free`/default widths, colors, binary data untouched, a held prompt appears within 100 ms, Zmodem pass-through; acceptance doors: a multi-node FOSSIL door, a single-node door with `copydrop` and a stale lock file, a door that drives the UART directly; ansi/utf8 callers, hangup grace for a door that ignores carrier, last screen in the node log, telnet negotiation and `FF` escaping, idle timeout |
 | `python3 test/console_test.py` | console I/O mode in both terminal profiles, a full-screen program, screen replacement, `graphics=end`, hangup, lockdown (`MOUNT`, `CONFIG -set`, `IPXNET` refused) |
@@ -1280,8 +1289,8 @@ door), `CONTEST` (a full-screen console program), `GFXTEST`, `FTEST`,
 ## Known limitations
 
 - Linux (POSIX) only.
-- Binary drop files (`EXITINFO.BBS`, `PCBOARD.SYS`, `USERS.SYS`) aren't
-  written yet.
+- `USERS.SYS` isn't written. `PCBOARD.SYS` and `EXITINFO.BBS` are written
+  on request only.
 - Text modes only in console mode and the sysop view; graphics shows a
   placeholder (or ends the session with `graphics=end`).
 - Fossil-mode text replacement can't match text drawn with cursor
@@ -1300,7 +1309,7 @@ door), `CONTEST` (a full-screen console program), `GFXTEST`, `FTEST`,
 
 ### Open items
 
-- Binary drop files; legacy node-status files written from the registry.
+- `USERS.SYS`; legacy node-status files written from the registry.
 - Inter-node messaging devices or an INT 2Fh API; server notices to callers.
 - A per-user file beyond `USERS.LST` (time used today, first/last call).
 - Nightly maintenance (a daily command run while nobody is in a door); until
