@@ -122,6 +122,7 @@ CNullModem::CNullModem(Bitu id, CommandLine* cmd):CSerial (id, cmd) {
 #if SERIAL_DEBUG
 					log_ser(dbg_aux,"Nullmodem: Connected to %s",peernamebuf);
 #endif
+					rx_state=N_RX_IDLE;	// upstream bug: was left at N_RX_DISC, so nothing was ever received
 					setEvent(SERIAL_POLLING_EVENT, 1);
 
 					CSerial::Init_Registers ();
@@ -234,6 +235,7 @@ void CNullModem::ClientConnect(){
 	if(!transparent) setRTSDTR(getRTS(), getDTR());
 	rx_state=N_RX_IDLE;
 	LOG_MSG("Serial%d: Connected to %s",idnumber+1,peernamebuf);
+	setCD(true);	// carrier present while connected
 	setEvent(SERIAL_POLLING_EVENT, 1);
 }
 
@@ -246,6 +248,7 @@ void CNullModem::Disconnect() {
 	clientsocket=0;
 	setDSR(false);
 	setCTS(false);
+	setCD(false);	// carrier lost (FOSSIL/door hangup detection)
 	if(serverport) {
 		serversocket = new TCPServerSocket(serverport);
 		if(serversocket->isopen) 
@@ -396,6 +399,7 @@ void CNullModem::handleUpperEvent(Bit16u type) {
 				// we don't accept further connections
 				delete serversocket;
 				serversocket=0;
+				setCD(true);	// carrier present while connected
 
 				// transmit the line status
 				setRTSDTR(getRTS(), getDTR());

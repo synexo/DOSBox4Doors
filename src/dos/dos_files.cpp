@@ -29,6 +29,7 @@
 #include "regs.h"
 #include "dos_inc.h"
 #include "drives.h"
+#include "dos_share.h"
 #include "cross.h"
 
 #define DOS_FILESTART 4
@@ -289,6 +290,7 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
 	}
 
 	if (Drives[drivenew]->Rename(fullold,fullnew)) return true;
+	if (SHARE_TakeError()) return false;	// file is open (SHARE)
 	/* If it still fails. which error should we give ? PATH NOT FOUND or EACCESS */
 	LOG(LOG_FILES,LOG_NORMAL)("Rename fails for %s to %s, no proper errorcode returned.",oldname,newname);
 	DOS_SetError(DOSERR_FILE_NOT_FOUND);
@@ -499,6 +501,7 @@ bool DOS_CreateFile(char const * name,Bit16u attributes,Bit16u * entry) {
 		psp.SetFileHandle(*entry,handle);
 		return true;
 	} else {
+		if (SHARE_TakeError()) return false;	// sharing violation
 		if(!PathExists(name)) DOS_SetError(DOSERR_PATH_NOT_FOUND); 
 		else DOS_SetError(DOSERR_FILE_NOT_FOUND);
 		return false;
@@ -556,6 +559,7 @@ bool DOS_OpenFile(char const * name,Bit8u flags,Bit16u * entry) {
 		psp.SetFileHandle(*entry,handle);
 		return true;
 	} else {
+		if (SHARE_TakeError()) return false;	// sharing violation etc.
 		//Test if file exists, but opened in read-write mode (and writeprotected)
 		if(((flags&3) != OPEN_READ) && Drives[drive]->FileExists(fullname))
 			DOS_SetError(DOSERR_ACCESS_DENIED);
@@ -601,6 +605,9 @@ bool DOS_OpenFileExtended(char const * name, Bit16u flags, Bit16u createAttr, Bi
 				break;
 		}
 	} else {
+		// Open failed because of SHARE: don't create/replace the file
+		if (dos.errorcode==DOSERR_SHARING_VIOLATION ||
+		    dos.errorcode==DOSERR_ACCESS_CODE_INVALID) return false;
 		// File doesn't exist
 		if ((action & 0xf0)==0) {
 			// uses error code from failed open
@@ -624,6 +631,7 @@ bool DOS_UnlinkFile(char const * const name) {
 	if(Drives[drive]->FileUnlink(fullname)){
 		return true;
 	} else {
+		if (SHARE_TakeError()) return false;	// file is open (SHARE)
 		DOS_SetError(DOSERR_FILE_NOT_FOUND);
 		return false;
 	}

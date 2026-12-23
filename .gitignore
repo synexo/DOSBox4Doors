@@ -1,0 +1,29 @@
+# --- autotools-generated (regenerate with ./autogen.sh) ---
+/configure
+/aclocal.m4
+/config.h.in
+/config.h.in~
+/compile
+/config.guess
+/config.sub
+/depcomp
+/install-sh
+/missing
+/autom4te.cache/
+Makefile.in
+
+# --- configure / build output ---
+Makefile
+/config.h
+/config.log
+/config.status
+/stamp-h1
+.deps/
+*.o
+*.a
+/src/dosbox
+
+# --- misc ---
+*.orig
+*.rej
+*~

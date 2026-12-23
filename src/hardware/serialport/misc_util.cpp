@@ -157,7 +157,8 @@ TCPClientSocket::TCPClientSocket(const char* destination, Bit16u port) {
 }
 
 TCPClientSocket::~TCPClientSocket() {
-	
+	// send what is still buffered (e.g. a door's last output before exit)
+	if(isopen && mysock && sendbuffer) FlushBuffer();
 	if(sendbuffer) delete [] sendbuffer;
 #ifdef NATIVESOCKETS
 	if(nativetcpstruct) delete [] nativetcpstruct;

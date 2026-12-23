@@ -23,12 +23,14 @@
 #include <string.h>
 #include <time.h>
 #include <errno.h>
+#include <string>
 
 #include "dosbox.h"
 #include "dos_inc.h"
 #include "drives.h"
 #include "support.h"
 #include "cross.h"
+#include "dos_share.h"
 #include "inout.h"
 
 class localFile : public DOS_File {
@@ -65,6 +67,8 @@ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/)
 
 	}
 	
+	std::string hostname(temp_name);
+	if (existing_file && !SHARE_CheckCreate(hostname.c_str())) return false;
 	FILE * hand = fopen_wrap(temp_name,"wb+");
 	if (!hand){
 		LOG_MSG("Warning: file creation failed: %s",newname);
@@ -75,6 +79,7 @@ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/)
 	/* Make the 16 bit device information */
 	*file=new localFile(name,hand);
 	(*file)->flags=OPEN_READWRITE;
+	SHARE_OnOpen(*file,hostname.c_str(),hand,OPEN_READWRITE);
 
 	return true;
 }
@@ -110,6 +115,12 @@ bool localDrive::FileOpen(DOS_File * * file,char * name,Bit32u flags) {
 
 	*file=new localFile(name,hand);
 	(*file)->flags=flags;  //for the inheritance flag and maybe check for others.
+	if (!SHARE_OnOpen(*file,newname,hand,flags)) {
+		fclose(hand);
+		delete *file;
+		*file=0;
+		return false;
+	}
 //	(*file)->SetFileName(newname);
 	return true;
 }
@@ -140,6 +151,7 @@ bool localDrive::FileUnlink(char * name) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	char *fullname = dirCache.GetExpandName(newname);
+	if (!SHARE_CheckDelete(fullname)) return false;
 	if (unlink(fullname)) {
 		//Unlink failed for some reason try finding it.
 		struct stat buffer;
@@ -350,6 +362,7 @@ bool localDrive::Rename(char * oldname,char * newname) {
 	strcat(newold,oldname);
 	CROSS_FILENAME(newold);
 	dirCache.ExpandName(newold);
+	if (!SHARE_CheckDelete(newold)) return false;
 	
 	char newnew[CROSS_LEN];
 	strcpy(newnew,basedir);
@@ -440,6 +453,7 @@ bool localFile::Read(Bit8u * data,Bit16u * size) {
 		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
+	if (!SHARE_CheckIO(this,(Bit32u)ftell(fhandle),*size,false)) return false;
 	if (last_action==WRITE) fseek(fhandle,ftell(fhandle),SEEK_SET);
 	last_action=READ;
 	*size=(Bit16u)fread(data,1,*size,fhandle);
@@ -456,6 +470,7 @@ bool localFile::Write(Bit8u * data,Bit16u * size) {
 		DOS_SetError(DOSERR_ACCESS_DENIED);
 		return false;
 	}
+	if (!SHARE_CheckIO(this,(Bit32u)ftell(fhandle),*size,true)) return false;
 	if (last_action==READ) fseek(fhandle,ftell(fhandle),SEEK_SET);
 	last_action=WRITE;
 	if(*size==0){  
@@ -498,6 +513,7 @@ bool localFile::Seek(Bit32u * pos,Bit32u type) {
 bool localFile::Close() {
 	// only close if one reference left
 	if (refCtr==1) {
+		SHARE_OnClose(this);
 		if(fhandle) fclose(fhandle);
 		fhandle = 0;
 		open = false;

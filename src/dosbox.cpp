@@ -85,6 +85,9 @@ void PCSPEAKER_Init(Section*);
 void TANDYSOUND_Init(Section*);
 void DISNEY_Init(Section*);
 void SERIAL_Init(Section*); 
+void TELNETCON_Init(Section*);
+void FOSSIL_Init(Section*);
+void SHARE_Init(Section*);
 
 
 #if C_IPX
@@ -725,6 +728,38 @@ void DOSBOX_Init(void) {
 	Pmulti_remain->Set_help("see serial1");
 
 
+	secprop=control->AddSection_prop("telnetconsole",&TELNETCON_Init,true);
+	Pbool = secprop->Add_bool("enabled",Property::Changeable::WhenIdle,false);
+	Pbool->Set_help("Serve the text-mode screen over telnet on 127.0.0.1.");
+	Pint = secprop->Add_int("port",Property::Changeable::WhenIdle,2323);
+	Pint->Set_help("TCP port for the telnet console.");
+	Pbool = secprop->Add_bool("brightbg",Property::Changeable::WhenIdle,false);
+	Pbool->Set_help("Treat attribute bit 7 as bright background instead of blink.");
+
+	secprop=control->AddSection_prop("fossil",&FOSSIL_Init,false);
+	Pbool = secprop->Add_bool("enabled",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Install the built-in FOSSIL driver (INT 14h) for BBS doors.\n"
+		"Replaces BNU/X00. Data goes through the [serial] COM port.");
+	Pstring = secprop->Add_string("ports",Property::Changeable::OnlyAtStart,"all");
+	Pstring->Set_help("COM ports served by the FOSSIL: all, or a list such as 1 or 1,2.\n"
+		"Other ports keep the plain BIOS INT 14h behaviour.");
+	Pint = secprop->Add_int("rxbuffer",Property::Changeable::OnlyAtStart,4096);
+	Pint->SetMinMax(256,32768);
+	Pint->Set_help("Receive buffer size in bytes (256-32768).");
+	Pint = secprop->Add_int("txbuffer",Property::Changeable::OnlyAtStart,4096);
+	Pint->SetMinMax(256,32768);
+	Pint->Set_help("Transmit buffer size in bytes (256-32768).");
+	Pint = secprop->Add_int("speedup",Property::Changeable::OnlyAtStart,8);
+	Pint->SetMinMax(1,64);
+	Pint->Set_help("While a port is in FOSSIL use, the emulated UART runs this many\n"
+		"times faster than 115200 bps (1 = real UART timing).");
+	Pbool = secprop->Add_bool("lockbaud",Property::Changeable::OnlyAtStart,true);
+	Pbool->Set_help("Keep the UART at its fastest rate and ignore baud changes\n"
+		"(function 00h still sets data bits, parity and stop bits).");
+	Pbool = secprop->Add_bool("watchdog",Property::Changeable::OnlyAtStart,true);
+	Pbool->Set_help("Honour function 14h: exit DOSBox when carrier drops while a door\n"
+		"has the watchdog enabled.");
+
 	/* All the DOS Related stuff, which will eventually start up in the shell */
 	secprop=control->AddSection_prop("dos",&DOS_Init,false);//done
 	secprop->AddInitFunction(&XMS_Init,true);//done
@@ -743,6 +778,11 @@ void DOSBOX_Init(void) {
 	Pstring->Set_help("Language code of the keyboard layout (or none).");
 
 	// Mscdex
+	secprop->AddInitFunction(&SHARE_Init);
+	Pbool = secprop->Add_bool("share",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Built-in SHARE: report SHARE as loaded, enforce sharing modes and\n"
+		"INT 21h 5Ch record locks with host locks, so several DOSBox processes\n"
+		"(BBS nodes) can safely share files. Replaces SHARE.EXE/FAKESHAR.COM.");
 	secprop->AddInitFunction(&MSCDEX_Init);
 	secprop->AddInitFunction(&DRIVES_Init);
 	secprop->AddInitFunction(&CDROM_Image_Init);

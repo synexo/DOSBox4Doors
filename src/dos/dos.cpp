@@ -28,6 +28,7 @@
 #include "callback.h"
 #include "regs.h"
 #include "dos_inc.h"
+#include "dos_share.h"
 #include "setup.h"
 #include "support.h"
 #include "serialport.h"
@@ -884,10 +885,14 @@ static Bitu DOS_21Handler(void) {
 			}
 			break;
 		}
-	case 0x5c:			/* FLOCK File region locking */
-		DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID);
-		reg_ax = dos.errorcode;
-		CALLBACK_SCF(true);
+	case 0x5c:			/* FLOCK File region locking (SHARE) */
+		if (SHARE_LockRegion(reg_bx,((Bit32u)reg_cx<<16)|reg_dx,
+		                     ((Bit32u)reg_si<<16)|reg_di,reg_al)) {
+			CALLBACK_SCF(false);
+		} else {
+			reg_ax = dos.errorcode;
+			CALLBACK_SCF(true);
+		}
 		break;
 	case 0x5d:					/* Network Functions */
 		if(reg_al == 0x06) {

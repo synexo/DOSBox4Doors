@@ -1,0 +1,1965 @@
+diff --git a/include/dos_share.h b/include/dos_share.h
+new file mode 100644
+index 0000000..7f7a721
+--- /dev/null
++++ b/include/dos_share.h
+@@ -0,0 +1,46 @@
++/*
++ *  dos_share.h - SHARE (file sharing and record locking) for DOSBox
++ *
++ *  Copyright (C) 2026  <YOUR NAME>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ */
++#ifndef DOSBOX_DOS_SHARE_H
++#define DOSBOX_DOS_SHARE_H
++
++#include <stdio.h>
++#include "dosbox.h"
++
++class DOS_File;
++class Section;
++
++#define DOSERR_SHARING_VIOLATION 0x20
++#define DOSERR_LOCK_VIOLATION    0x21
++
++void SHARE_Init(Section* sec);
++bool SHARE_Enabled(void);
++
++/* localDrive hooks. hostpath is the host file name. */
++bool SHARE_OnOpen(DOS_File* file, const char* hostpath, FILE* hand, Bit32u flags);
++bool SHARE_CheckCreate(const char* hostpath);   /* before truncating a file  */
++bool SHARE_CheckDelete(const char* hostpath);   /* before unlink/rename      */
++void SHARE_OnClose(DOS_File* file);             /* last reference closed     */
++bool SHARE_CheckIO(DOS_File* file, Bit32u pos, Bit32u len, bool write);
++
++/* INT 21h AH=5Ch: AL=0 lock, AL=1 unlock. Sets DOS error on failure. */
++bool SHARE_LockRegion(Bit16u entry, Bit32u offset, Bit32u length, Bit8u al);
++
++/* If a SHARE check made the last open/create/delete/rename fail, set that
++ * DOS error again (the generic failure path would overwrite it) and
++ * return true. */
++bool SHARE_TakeError(void);
++
++#endif
+diff --git a/include/serialport.h b/include/serialport.h
+index aa2446a..e571f8d 100644
+--- a/include/serialport.h
++++ b/include/serialport.h
+@@ -150,6 +150,7 @@ public:
+ 	IO_WriteHandleObject WriteHandler[8];
+ 
+ 	float bytetime; // how long a byte takes to transmit/receive in milliseconds
++	Bitu speedup; // FOSSIL: divide bytetime by this (1 = real UART timing)
+ 	void changeLineProperties();
+ 	Bitu idnumber;
+ 
+diff --git a/src/dos/Makefile.am b/src/dos/Makefile.am
+index 3bdfbf5..341ba2a 100644
+--- a/src/dos/Makefile.am
++++ b/src/dos/Makefile.am
+@@ -3,7 +3,7 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
+ noinst_LIBRARIES = libdos.a
+ EXTRA_DIST = scsidefs.h wnaspi32.h dos_codepages.h dos_keyboard_layout_data.h
+ libdos_a_SOURCES = dos.cpp dos_devices.cpp dos_execute.cpp dos_files.cpp dos_ioctl.cpp dos_memory.cpp \
+-                   dos_misc.cpp dos_classes.cpp dos_programs.cpp dos_tables.cpp \
++                   dos_misc.cpp dos_classes.cpp dos_programs.cpp dos_share.cpp dos_tables.cpp \
+ 		   drives.cpp drives.h drive_virtual.cpp drive_local.cpp drive_cache.cpp drive_fat.cpp \
+ 		   drive_iso.cpp dev_con.h dos_mscdex.cpp dos_keyboard_layout.cpp \
+ 		   cdrom.h cdrom.cpp cdrom_ioctl_win32.cpp cdrom_aspi_win32.cpp cdrom_ioctl_linux.cpp cdrom_image.cpp \
+diff --git a/src/dos/dos.cpp b/src/dos/dos.cpp
+index 35eb73e..a0b905d 100644
+--- a/src/dos/dos.cpp
++++ b/src/dos/dos.cpp
+@@ -28,6 +28,7 @@
+ #include "callback.h"
+ #include "regs.h"
+ #include "dos_inc.h"
++#include "dos_share.h"
+ #include "setup.h"
+ #include "support.h"
+ #include "serialport.h"
+@@ -884,10 +885,14 @@ static Bitu DOS_21Handler(void) {
+ 			}
+ 			break;
+ 		}
+-	case 0x5c:			/* FLOCK File region locking */
+-		DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID);
+-		reg_ax = dos.errorcode;
+-		CALLBACK_SCF(true);
++	case 0x5c:			/* FLOCK File region locking (SHARE) */
++		if (SHARE_LockRegion(reg_bx,((Bit32u)reg_cx<<16)|reg_dx,
++		                     ((Bit32u)reg_si<<16)|reg_di,reg_al)) {
++			CALLBACK_SCF(false);
++		} else {
++			reg_ax = dos.errorcode;
++			CALLBACK_SCF(true);
++		}
+ 		break;
+ 	case 0x5d:					/* Network Functions */
+ 		if(reg_al == 0x06) {
+diff --git a/src/dos/dos_files.cpp b/src/dos/dos_files.cpp
+index a967fd5..91f8f80 100644
+--- a/src/dos/dos_files.cpp
++++ b/src/dos/dos_files.cpp
+@@ -29,6 +29,7 @@
+ #include "regs.h"
+ #include "dos_inc.h"
+ #include "drives.h"
++#include "dos_share.h"
+ #include "cross.h"
+ 
+ #define DOS_FILESTART 4
+@@ -289,6 +290,7 @@ bool DOS_Rename(char const * const oldname,char const * const newname) {
+ 	}
+ 
+ 	if (Drives[drivenew]->Rename(fullold,fullnew)) return true;
++	if (SHARE_TakeError()) return false;	// file is open (SHARE)
+ 	/* If it still fails. which error should we give ? PATH NOT FOUND or EACCESS */
+ 	LOG(LOG_FILES,LOG_NORMAL)("Rename fails for %s to %s, no proper errorcode returned.",oldname,newname);
+ 	DOS_SetError(DOSERR_FILE_NOT_FOUND);
+@@ -499,6 +501,7 @@ bool DOS_CreateFile(char const * name,Bit16u attributes,Bit16u * entry) {
+ 		psp.SetFileHandle(*entry,handle);
+ 		return true;
+ 	} else {
++		if (SHARE_TakeError()) return false;	// sharing violation
+ 		if(!PathExists(name)) DOS_SetError(DOSERR_PATH_NOT_FOUND); 
+ 		else DOS_SetError(DOSERR_FILE_NOT_FOUND);
+ 		return false;
+@@ -556,6 +559,7 @@ bool DOS_OpenFile(char const * name,Bit8u flags,Bit16u * entry) {
+ 		psp.SetFileHandle(*entry,handle);
+ 		return true;
+ 	} else {
++		if (SHARE_TakeError()) return false;	// sharing violation etc.
+ 		//Test if file exists, but opened in read-write mode (and writeprotected)
+ 		if(((flags&3) != OPEN_READ) && Drives[drive]->FileExists(fullname))
+ 			DOS_SetError(DOSERR_ACCESS_DENIED);
+@@ -601,6 +605,9 @@ bool DOS_OpenFileExtended(char const * name, Bit16u flags, Bit16u createAttr, Bi
+ 				break;
+ 		}
+ 	} else {
++		// Open failed because of SHARE: don't create/replace the file
++		if (dos.errorcode==DOSERR_SHARING_VIOLATION ||
++		    dos.errorcode==DOSERR_ACCESS_CODE_INVALID) return false;
+ 		// File doesn't exist
+ 		if ((action & 0xf0)==0) {
+ 			// uses error code from failed open
+@@ -624,6 +631,7 @@ bool DOS_UnlinkFile(char const * const name) {
+ 	if(Drives[drive]->FileUnlink(fullname)){
+ 		return true;
+ 	} else {
++		if (SHARE_TakeError()) return false;	// file is open (SHARE)
+ 		DOS_SetError(DOSERR_FILE_NOT_FOUND);
+ 		return false;
+ 	}
+diff --git a/src/dos/dos_share.cpp b/src/dos/dos_share.cpp
+new file mode 100644
+index 0000000..a9d1c14
+--- /dev/null
++++ b/src/dos/dos_share.cpp
+@@ -0,0 +1,317 @@
++/*
++ *  dos_share.cpp - SHARE (file sharing and record locking) for DOSBox
++ *
++ *  Copyright (C) 2026  <YOUR NAME>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  Replaces SHARE.EXE / FAKESHAR.COM:
++ *   - INT 2Fh AX=1000h reports SHARE as installed (AL=FFh).
++ *   - INT 21h AH=5Ch locks and unlocks byte ranges.
++ *   - Sharing modes of INT 21h 3Dh/6Ch opens (deny all/write/read/none)
++ *     are enforced; reads and writes that touch a region locked through
++ *     another handle fail with error 21h (lock violation).
++ *
++ *  All state lives in host locks, so several DOSBox processes (one per BBS
++ *  node) working on the same files see each other. Linux open file
++ *  description (OFD) locks are used: they belong to one open() of a file,
++ *  which matches DOS (a lock belongs to a handle, not to the process), and
++ *  unlike classic POSIX locks they are not dropped when some other
++ *  descriptor for the same file is closed.
++ *
++ *  Each DOS open of a local file gets its own host descriptor ("lock fd").
++ *    - 5Ch locks: F_WRLCK on the same byte range (F_RDLCK if the host file
++ *      can only be opened read-only).
++ *    - Sharing modes: read locks on four marker bytes far beyond any DOS
++ *      file offset: "open for read", "open for write", "denies read",
++ *      "denies write". An open checks the markers held by others (F_GETLK)
++ *      after setting its own, and backs off and retries on conflict, so two
++ *      racing opens can never both succeed with incompatible modes.
++ *  Files are unbuffered in the C library while SHARE is on, so data written
++ *  by one node is visible to the others immediately.
++ *
++ *  See README.md ("SHARE and file locking") for details and limitations.
++ */
++#include "dosbox.h"
++#include "setup.h"
++#include "regs.h"
++#include "callback.h"
++#include "dos_inc.h"
++#include "dos_system.h"
++#include "dos_share.h"
++
++#include <map>
++#include <vector>
++#include <utility>
++
++#if defined(__linux__)
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++#include <string.h>
++#include <stdlib.h>
++#include <sys/types.h>
++#endif
++
++#if defined(__linux__) && defined(F_OFD_SETLK)
++#define SHARE_HOSTLOCKS 1
++#else
++#define SHARE_HOSTLOCKS 0
++#endif
++
++namespace {
++
++bool enabled = false;
++Bit16u pending_error = 0;
++
++void Fail(Bit16u code) {
++	pending_error = code;
++	DOS_SetError(code);
++}
++
++bool Multiplex(void) {
++	if (reg_ax == 0x1000) {            // SHARE installation check
++		reg_al = 0xFF;
++		return true;
++	}
++	return false;
++}
++
++#if SHARE_HOSTLOCKS
++
++// DOS offsets and lengths are 32 bit, so a lock never goes past 2^33.
++const off_t MARK_BASE = (sizeof(off_t) >= 8) ? ((off_t)1 << 33) : (off_t)0x7FFFFFF0;
++enum { MARK_READ = 0, MARK_WRITE = 1, MARK_DENYREAD = 2, MARK_DENYWRITE = 3 };
++
++struct Region { Bit64u off, len; };
++
++struct ShareFile {
++	int fd;
++	bool writable;                     // lock fd opened read/write
++	std::vector<Region> locks;         // our 5Ch locks, for DOS unlock rules
++};
++
++std::map<DOS_File*, ShareFile> files;
++
++bool Lock(int fd, short type, off_t start, off_t len, bool wait = false) {
++	struct flock fl;
++	memset(&fl, 0, sizeof(fl));
++	fl.l_type = type;
++	fl.l_whence = SEEK_SET;
++	fl.l_start = start;
++	fl.l_len = len;
++	return fcntl(fd, wait ? F_OFD_SETLKW : F_OFD_SETLK, &fl) == 0;
++}
++
++// Does any other open file description hold a lock that conflicts with a
++// lock of this type on the range?
++bool Conflict(int fd, short type, off_t start, off_t len) {
++	struct flock fl;
++	memset(&fl, 0, sizeof(fl));
++	fl.l_type = type;
++	fl.l_whence = SEEK_SET;
++	fl.l_start = start;
++	fl.l_len = len;
++	if (fcntl(fd, F_OFD_GETLK, &fl) != 0) return false;
++	return fl.l_type != F_UNLCK;
++}
++
++bool MarkHeld(int fd, int mark) {
++	return Conflict(fd, F_WRLCK, MARK_BASE + mark, 1);
++}
++
++int OpenLockFd(const char* path, bool* writable) {
++	int fd = open(path, O_RDWR | O_CLOEXEC);
++	*writable = fd >= 0;
++	if (fd < 0) fd = open(path, O_RDONLY | O_CLOEXEC);
++	return fd;
++}
++
++void BackOff(int attempt) {
++	usleep(200 + (rand() % 800) * (attempt + 1));
++}
++
++#endif // SHARE_HOSTLOCKS
++
++} // namespace
++
++bool SHARE_Enabled(void) { return enabled; }
++
++bool SHARE_TakeError(void) {
++	if (!pending_error) return false;
++	DOS_SetError(pending_error);
++	pending_error = 0;
++	return true;
++}
++
++#if SHARE_HOSTLOCKS
++
++bool SHARE_OnOpen(DOS_File* file, const char* hostpath, FILE* hand, Bit32u flags) {
++	pending_error = 0;
++	if (!enabled) return true;
++	Bit32u access = flags & 0x07;
++	Bit32u share = (flags >> 4) & 0x07;
++	if (share > 4) { Fail(DOSERR_ACCESS_CODE_INVALID); return false; }
++
++	bool want_r = access != OPEN_WRITE;
++	bool want_w = access != OPEN_READ;
++	bool deny_r = share == 1 || share == 3;           // deny all, deny read
++	bool deny_w = share == 1 || share == 2;           // deny all, deny write
++	// share == 0 (compatibility) is treated as deny none; see README.
++
++	bool writable;
++	int fd = OpenLockFd(hostpath, &writable);
++	if (fd < 0) {
++		LOG_MSG("SHARE: cannot track %s (%s), opened without sharing checks",
++		        hostpath, strerror(errno));
++		return true;
++	}
++	for (int attempt = 0; attempt < 4; attempt++) {
++		bool ok = true;
++		if (want_r) ok &= Lock(fd, F_RDLCK, MARK_BASE + MARK_READ, 1);
++		if (want_w) ok &= Lock(fd, F_RDLCK, MARK_BASE + MARK_WRITE, 1);
++		if (deny_r) ok &= Lock(fd, F_RDLCK, MARK_BASE + MARK_DENYREAD, 1);
++		if (deny_w) ok &= Lock(fd, F_RDLCK, MARK_BASE + MARK_DENYWRITE, 1);
++		bool conflict = !ok ||
++			(want_r && MarkHeld(fd, MARK_DENYREAD)) ||
++			(want_w && MarkHeld(fd, MARK_DENYWRITE)) ||
++			(deny_r && MarkHeld(fd, MARK_READ)) ||
++			(deny_w && MarkHeld(fd, MARK_WRITE));
++		if (!conflict) {
++			ShareFile sf;
++			sf.fd = fd;
++			sf.writable = writable;
++			files[file] = sf;
++			// no C library buffering: other nodes must see our writes at once
++			if (hand) setvbuf(hand, NULL, _IONBF, 0);
++			return true;
++		}
++		Lock(fd, F_UNLCK, MARK_BASE, 4);
++		BackOff(attempt);
++	}
++	close(fd);
++	Fail(DOSERR_SHARING_VIOLATION);
++	return false;
++}
++
++bool SHARE_CheckCreate(const char* hostpath) {
++	pending_error = 0;
++	if (!enabled) return true;
++	bool writable;
++	int fd = OpenLockFd(hostpath, &writable);
++	if (fd < 0) return true;                          // new file
++	// create = open for read/write in compatibility mode, then truncate
++	bool conflict = MarkHeld(fd, MARK_DENYREAD) || MarkHeld(fd, MARK_DENYWRITE);
++	close(fd);
++	if (conflict) Fail(DOSERR_SHARING_VIOLATION);
++	return !conflict;
++}
++
++bool SHARE_CheckDelete(const char* hostpath) {
++	pending_error = 0;
++	if (!enabled) return true;
++	bool writable;
++	int fd = OpenLockFd(hostpath, &writable);
++	if (fd < 0) return true;
++	// any open handle (in any DOSBox, including our own) blocks delete/rename
++	bool open_elsewhere = Conflict(fd, F_WRLCK, MARK_BASE, 4);
++	close(fd);
++	if (open_elsewhere) Fail(DOSERR_ACCESS_DENIED);
++	return !open_elsewhere;
++}
++
++void SHARE_OnClose(DOS_File* file) {
++	std::map<DOS_File*, ShareFile>::iterator it = files.find(file);
++	if (it == files.end()) return;
++	close(it->second.fd);                              // drops all its locks
++	files.erase(it);
++}
++
++bool SHARE_CheckIO(DOS_File* file, Bit32u pos, Bit32u len, bool write) {
++	if (!enabled || len == 0) return true;
++	std::map<DOS_File*, ShareFile>::iterator it = files.find(file);
++	if (it == files.end()) return true;
++	if (!Conflict(it->second.fd, write ? F_WRLCK : F_RDLCK, (off_t)pos, (off_t)len))
++		return true;
++	DOS_SetError(DOSERR_LOCK_VIOLATION);
++	return false;
++}
++
++bool SHARE_LockRegion(Bit16u entry, Bit32u offset, Bit32u length, Bit8u al) {
++	if (!enabled) {                                    // upstream behaviour
++		DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID);
++		return false;
++	}
++	if (al > 1) { DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID); return false; }
++	Bit8u handle = RealHandle(entry);
++	if (handle >= DOS_FILES || !Files[handle] || !Files[handle]->IsOpen()) {
++		DOS_SetError(DOSERR_INVALID_HANDLE);
++		return false;
++	}
++	std::map<DOS_File*, ShareFile>::iterator it = files.find(Files[handle]);
++	if (it == files.end()) return true;                // device/virtual drive
++	ShareFile& sf = it->second;
++	if (length == 0) return true;
++	Bit64u off = offset, len = length;
++
++	if (al == 0) {                                     // lock
++		for (size_t i = 0; i < sf.locks.size(); i++) {
++			const Region& r = sf.locks[i];
++			if (off < r.off + r.len && r.off < off + len) {
++				DOS_SetError(DOSERR_LOCK_VIOLATION);   // overlaps our own lock
++				return false;
++			}
++		}
++		short type = sf.writable ? F_WRLCK : F_RDLCK;
++		if (!Lock(sf.fd, type, (off_t)off, (off_t)len)) {
++			DOS_SetError(DOSERR_LOCK_VIOLATION);
++			return false;
++		}
++		Region r = {off, len};
++		sf.locks.push_back(r);
++		return true;
++	}
++	for (size_t i = 0; i < sf.locks.size(); i++) {     // unlock: exact match
++		if (sf.locks[i].off == off && sf.locks[i].len == len) {
++			Lock(sf.fd, F_UNLCK, (off_t)off, (off_t)len);
++			sf.locks.erase(sf.locks.begin() + i);
++			return true;
++		}
++	}
++	DOS_SetError(DOSERR_LOCK_VIOLATION);
++	return false;
++}
++
++#else // no OFD locks on this platform: report SHARE but don't enforce
++
++bool SHARE_OnOpen(DOS_File*, const char*, FILE*, Bit32u) { pending_error = 0; return true; }
++bool SHARE_CheckCreate(const char*) { pending_error = 0; return true; }
++bool SHARE_CheckDelete(const char*) { pending_error = 0; return true; }
++void SHARE_OnClose(DOS_File*) {}
++bool SHARE_CheckIO(DOS_File*, Bit32u, Bit32u, bool) { return true; }
++bool SHARE_LockRegion(Bit16u, Bit32u, Bit32u, Bit8u al) {
++	if (!enabled || al > 1) { DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID); return false; }
++	return true;
++}
++
++#endif
++
++void SHARE_Init(Section* sec) {
++	Section_prop* section = static_cast<Section_prop*>(sec);
++	enabled = section->Get_bool("share");
++	if (!enabled) return;
++	DOS_AddMultiplexHandler(&Multiplex);
++#if SHARE_HOSTLOCKS
++	LOG_MSG("SHARE: file sharing and locking enabled (host OFD locks)");
++#else
++	LOG_MSG("SHARE: no host lock support on this platform; locks always succeed");
++#endif
++}
+diff --git a/src/dos/drive_local.cpp b/src/dos/drive_local.cpp
+index 9a36cba..d2ad730 100644
+--- a/src/dos/drive_local.cpp
++++ b/src/dos/drive_local.cpp
+@@ -23,12 +23,14 @@
+ #include <string.h>
+ #include <time.h>
+ #include <errno.h>
++#include <string>
+ 
+ #include "dosbox.h"
+ #include "dos_inc.h"
+ #include "drives.h"
+ #include "support.h"
+ #include "cross.h"
++#include "dos_share.h"
+ #include "inout.h"
+ 
+ class localFile : public DOS_File {
+@@ -65,6 +67,8 @@ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/)
+ 
+ 	}
+ 	
++	std::string hostname(temp_name);
++	if (existing_file && !SHARE_CheckCreate(hostname.c_str())) return false;
+ 	FILE * hand = fopen_wrap(temp_name,"wb+");
+ 	if (!hand){
+ 		LOG_MSG("Warning: file creation failed: %s",newname);
+@@ -75,6 +79,7 @@ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/)
+ 	/* Make the 16 bit device information */
+ 	*file=new localFile(name,hand);
+ 	(*file)->flags=OPEN_READWRITE;
++	SHARE_OnOpen(*file,hostname.c_str(),hand,OPEN_READWRITE);
+ 
+ 	return true;
+ }
+@@ -110,6 +115,12 @@ bool localDrive::FileOpen(DOS_File * * file,char * name,Bit32u flags) {
+ 
+ 	*file=new localFile(name,hand);
+ 	(*file)->flags=flags;  //for the inheritance flag and maybe check for others.
++	if (!SHARE_OnOpen(*file,newname,hand,flags)) {
++		fclose(hand);
++		delete *file;
++		*file=0;
++		return false;
++	}
+ //	(*file)->SetFileName(newname);
+ 	return true;
+ }
+@@ -140,6 +151,7 @@ bool localDrive::FileUnlink(char * name) {
+ 	strcat(newname,name);
+ 	CROSS_FILENAME(newname);
+ 	char *fullname = dirCache.GetExpandName(newname);
++	if (!SHARE_CheckDelete(fullname)) return false;
+ 	if (unlink(fullname)) {
+ 		//Unlink failed for some reason try finding it.
+ 		struct stat buffer;
+@@ -350,6 +362,7 @@ bool localDrive::Rename(char * oldname,char * newname) {
+ 	strcat(newold,oldname);
+ 	CROSS_FILENAME(newold);
+ 	dirCache.ExpandName(newold);
++	if (!SHARE_CheckDelete(newold)) return false;
+ 	
+ 	char newnew[CROSS_LEN];
+ 	strcpy(newnew,basedir);
+@@ -440,6 +453,7 @@ bool localFile::Read(Bit8u * data,Bit16u * size) {
+ 		DOS_SetError(DOSERR_ACCESS_DENIED);
+ 		return false;
+ 	}
++	if (!SHARE_CheckIO(this,(Bit32u)ftell(fhandle),*size,false)) return false;
+ 	if (last_action==WRITE) fseek(fhandle,ftell(fhandle),SEEK_SET);
+ 	last_action=READ;
+ 	*size=(Bit16u)fread(data,1,*size,fhandle);
+@@ -456,6 +470,7 @@ bool localFile::Write(Bit8u * data,Bit16u * size) {
+ 		DOS_SetError(DOSERR_ACCESS_DENIED);
+ 		return false;
+ 	}
++	if (!SHARE_CheckIO(this,(Bit32u)ftell(fhandle),*size,true)) return false;
+ 	if (last_action==READ) fseek(fhandle,ftell(fhandle),SEEK_SET);
+ 	last_action=WRITE;
+ 	if(*size==0){  
+@@ -498,6 +513,7 @@ bool localFile::Seek(Bit32u * pos,Bit32u type) {
+ bool localFile::Close() {
+ 	// only close if one reference left
+ 	if (refCtr==1) {
++		SHARE_OnClose(this);
+ 		if(fhandle) fclose(fhandle);
+ 		fhandle = 0;
+ 		open = false;
+diff --git a/src/dosbox.cpp b/src/dosbox.cpp
+index edee31a..a0d6956 100644
+--- a/src/dosbox.cpp
++++ b/src/dosbox.cpp
+@@ -85,6 +85,9 @@ void PCSPEAKER_Init(Section*);
+ void TANDYSOUND_Init(Section*);
+ void DISNEY_Init(Section*);
+ void SERIAL_Init(Section*); 
++void TELNETCON_Init(Section*);
++void FOSSIL_Init(Section*);
++void SHARE_Init(Section*);
+ 
+ 
+ #if C_IPX
+@@ -725,6 +728,38 @@ void DOSBOX_Init(void) {
+ 	Pmulti_remain->Set_help("see serial1");
+ 
+ 
++	secprop=control->AddSection_prop("telnetconsole",&TELNETCON_Init,true);
++	Pbool = secprop->Add_bool("enabled",Property::Changeable::WhenIdle,false);
++	Pbool->Set_help("Serve the text-mode screen over telnet on 127.0.0.1.");
++	Pint = secprop->Add_int("port",Property::Changeable::WhenIdle,2323);
++	Pint->Set_help("TCP port for the telnet console.");
++	Pbool = secprop->Add_bool("brightbg",Property::Changeable::WhenIdle,false);
++	Pbool->Set_help("Treat attribute bit 7 as bright background instead of blink.");
++
++	secprop=control->AddSection_prop("fossil",&FOSSIL_Init,false);
++	Pbool = secprop->Add_bool("enabled",Property::Changeable::OnlyAtStart,false);
++	Pbool->Set_help("Install the built-in FOSSIL driver (INT 14h) for BBS doors.\n"
++		"Replaces BNU/X00. Data goes through the [serial] COM port.");
++	Pstring = secprop->Add_string("ports",Property::Changeable::OnlyAtStart,"all");
++	Pstring->Set_help("COM ports served by the FOSSIL: all, or a list such as 1 or 1,2.\n"
++		"Other ports keep the plain BIOS INT 14h behaviour.");
++	Pint = secprop->Add_int("rxbuffer",Property::Changeable::OnlyAtStart,4096);
++	Pint->SetMinMax(256,32768);
++	Pint->Set_help("Receive buffer size in bytes (256-32768).");
++	Pint = secprop->Add_int("txbuffer",Property::Changeable::OnlyAtStart,4096);
++	Pint->SetMinMax(256,32768);
++	Pint->Set_help("Transmit buffer size in bytes (256-32768).");
++	Pint = secprop->Add_int("speedup",Property::Changeable::OnlyAtStart,8);
++	Pint->SetMinMax(1,64);
++	Pint->Set_help("While a port is in FOSSIL use, the emulated UART runs this many\n"
++		"times faster than 115200 bps (1 = real UART timing).");
++	Pbool = secprop->Add_bool("lockbaud",Property::Changeable::OnlyAtStart,true);
++	Pbool->Set_help("Keep the UART at its fastest rate and ignore baud changes\n"
++		"(function 00h still sets data bits, parity and stop bits).");
++	Pbool = secprop->Add_bool("watchdog",Property::Changeable::OnlyAtStart,true);
++	Pbool->Set_help("Honour function 14h: exit DOSBox when carrier drops while a door\n"
++		"has the watchdog enabled.");
++
+ 	/* All the DOS Related stuff, which will eventually start up in the shell */
+ 	secprop=control->AddSection_prop("dos",&DOS_Init,false);//done
+ 	secprop->AddInitFunction(&XMS_Init,true);//done
+@@ -743,6 +778,11 @@ void DOSBOX_Init(void) {
+ 	Pstring->Set_help("Language code of the keyboard layout (or none).");
+ 
+ 	// Mscdex
++	secprop->AddInitFunction(&SHARE_Init);
++	Pbool = secprop->Add_bool("share",Property::Changeable::OnlyAtStart,false);
++	Pbool->Set_help("Built-in SHARE: report SHARE as loaded, enforce sharing modes and\n"
++		"INT 21h 5Ch record locks with host locks, so several DOSBox processes\n"
++		"(BBS nodes) can safely share files. Replaces SHARE.EXE/FAKESHAR.COM.");
+ 	secprop->AddInitFunction(&MSCDEX_Init);
+ 	secprop->AddInitFunction(&DRIVES_Init);
+ 	secprop->AddInitFunction(&CDROM_Image_Init);
+diff --git a/src/hardware/Makefile.am b/src/hardware/Makefile.am
+index 2c3c3a6..b38a723 100644
+--- a/src/hardware/Makefile.am
++++ b/src/hardware/Makefile.am
+@@ -10,6 +10,6 @@ libhardware_a_SOURCES = adlib.cpp dma.cpp gameblaster.cpp hardware.cpp iohandler
+                         memory.cpp mixer.cpp pcspeaker.cpp pic.cpp sblaster.cpp tandy_sound.cpp timer.cpp \
+ 			vga.cpp vga_attr.cpp vga_crtc.cpp vga_dac.cpp vga_draw.cpp vga_gfx.cpp vga_other.cpp \
+ 			vga_memory.cpp vga_misc.cpp vga_seq.cpp vga_xga.cpp vga_s3.cpp vga_tseng.cpp vga_paradise.cpp \
+-			cmos.cpp disney.cpp gus.cpp mpu401.cpp ipx.cpp ipxserver.cpp dbopl.cpp
++			cmos.cpp disney.cpp gus.cpp mpu401.cpp ipx.cpp ipxserver.cpp dbopl.cpp telnetconsole.cpp fossil.cpp
+ 
+ 
+diff --git a/src/hardware/fossil.cpp b/src/hardware/fossil.cpp
+new file mode 100644
+index 0000000..95c025f
+--- /dev/null
++++ b/src/hardware/fossil.cpp
+@@ -0,0 +1,733 @@
++/*
++ *  fossil.cpp - built-in FOSSIL driver (FSC-0015, revision 5) for DOSBox
++ *
++ *  Copyright (C) 2026  <YOUR NAME>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  Replaces a FOSSIL TSR (BNU, X00, ...) for BBS doors. INT 14h is taken
++ *  over for the configured COM ports; calls for other ports are chained to
++ *  the original (BIOS) INT 14h handler.
++ *
++ *  Data path: the FOSSIL keeps its own receive/transmit ring buffers and
++ *  moves bytes to and from the emulated 16550 of the selected COM port
++ *  through its register interface (CSerial::Read_RHR/Write_THR/...). So any
++ *  [serial] backend works (nullmodem with inhsocket, modem, directserial).
++ *  The UART runs with interrupts off and FIFO on; a PIC event "pumps" the
++ *  FIFO into the ring buffers, which is what a real interrupt-driven FOSSIL
++ *  does. While a port is in FOSSIL use its byte time is divided by
++ *  [fossil] speedup, so throughput is not limited to 115200 bps.
++ *
++ *  See README.md ("FOSSIL driver") for the function list and design notes.
++ */
++#include "dosbox.h"
++#include "setup.h"
++#include "callback.h"
++#include "mem.h"
++#include "regs.h"
++#include "pic.h"
++#include "timer.h"
++#include "serialport.h"
++#include "dos_inc.h"
++#include "../ints/int10.h"
++
++#include <string.h>
++#include <stdlib.h>
++#include <ctype.h>
++#include <string>
++#include <vector>
++
++namespace {
++
++const Bit8u  FOSSIL_MAX_FUNCTION = 0x1B;   // highest function (excl. 7Eh+)
++const Bit8u  FOSSIL_SPEC_REV     = 5;      // FSC-0015 revision
++const Bit8u  FOSSIL_DRIVER_REV   = 1;      // our own revision (fn 1Bh)
++const char   FOSSIL_ID[]         = "DOSBox built-in FOSSIL";
++const Bit8u  DEFAULT_BAUDCODE    = 0x23;   // 38400 8N1 (fn 00h encoding)
++const Bitu   UART_FIFO           = 16;     // 16550 FIFO depth
++const Bitu   TICK_SLOTS          = 4;      // fn 16h table size
++
++// INT 14h entry stub, written into a callback slot (32 bytes):
++//   +0  EB 07           jmp short +9
++//   +2  90 90 90 90
++//   +6  54 19           FOSSIL signature 1954h
++//   +8  1B              highest function number
++//   +9  FB              sti
++//   +10 FE 38 nn nn     callback -> FOSSIL_Int14()
++//   +14 2E F6 06 xx xx 01  test byte cs:[stub+31],1   (chain flag)
++//   +20 75 01           jnz +1
++//   +22 CF              iret
++//   +23 EA oo oo ss ss  jmp far <previous INT 14h>
++//   +31 flag byte (1 = pass this call to the previous handler)
++const Bitu STUB_CHAIN_FLAG = 31;
++
++// INT 1Ch stub (fn 16h timer tick chain):
++//   +0  FE 38 nn nn     callback -> FOSSIL_Int1C()
++//   +4  EA oo oo ss ss  jmp far <previous INT 1Ch>
++
++class Ring {
++public:
++	void Resize(Bitu n) { buf.assign(n, 0); head = count = 0; }
++	void Clear() { head = count = 0; }
++	Bitu Size() const { return count; }
++	Bitu Capacity() const { return buf.size(); }
++	Bitu Free() const { return buf.size() - count; }
++	bool Empty() const { return count == 0; }
++	bool Full() const { return count == buf.size(); }
++	bool Push(Bit8u b) {
++		if (Full()) return false;
++		buf[(head + count) % buf.size()] = b;
++		count++;
++		return true;
++	}
++	Bit8u Peek() const { return buf[head]; }
++	Bit8u Pop() {
++		Bit8u b = buf[head];
++		head = (head + 1) % buf.size();
++		count--;
++		return b;
++	}
++private:
++	std::vector<Bit8u> buf;
++	Bitu head = 0, count = 0;
++};
++
++struct FossilPort {
++	CSerial* sp = 0;          // serial object this state belongs to
++	bool active = false;      // initialized (fn 04h or implicit)
++	bool pumping = false;     // pump event queued
++	Ring rx, tx;
++	bool overrun = false;
++	Bit8u flow = 0;           // fn 0Fh bits: 1 XON/XOFF tx, 2 RTS/CTS, 8 XON/XOFF rx
++	bool remote_xoff = false; // remote sent XOFF (tx held)
++	bool sent_xoff = false;   // we sent XOFF (rx flow control)
++	bool rts_low = false;     // RTS dropped (rx flow control)
++	Bit8u pending_ctl = 0;    // XON/XOFF to send before data
++	bool tx_disabled = false; // fn 10h bit 1
++	bool ctlck_check = false; // fn 10h bit 0
++	bool ctlck_seen = false;
++	bool watchdog = false;    // fn 14h
++	bool last_cd = false;
++	Bit8u baudcode = DEFAULT_BAUDCODE;
++	Bit8u lcr = 0x03;         // 8N1
++	Bit8u mcr = 0x03;         // DTR + RTS, OUT2 off (no IRQ)
++	bool brk = false;
++};
++
++struct FossilConfig {
++	bool port_enabled[4] = {false, false, false, false};
++	Bitu rxsize = 4096, txsize = 4096;
++	Bitu speedup = 8;
++	bool lockbaud = true;
++	bool watchdog = true;
++};
++
++class Fossil;
++Fossil* fossil = 0;
++
++// ------------------------------------------------------------------------
++
++class Fossil {
++public:
++	explicit Fossil(const FossilConfig& c);
++	~Fossil();
++
++	Bitu Int14();
++	Bitu Int1C();
++	void Pump(Bitu idx);
++	void Tick();
++
++private:
++	FossilConfig cfg;
++	FossilPort ports[4];
++	CALLBACK_HandlerObject cb14, cb1c, cbid;
++	RealPt stub14 = 0, stub1c = 0, idstr = 0;
++	RealPt old14 = 0, old1c = 0;
++	RealPt ctlc_flag = 0;         // fn 04h, BX=4F50h: ES:CX
++	RealPt tick_fn[TICK_SLOTS];
++
++	FossilPort* GetPort(Bit16u dx);
++	void ResetPort(FossilPort& p, CSerial* sp);
++	void Activate(FossilPort& p, bool reset);
++	void Release(FossilPort& p);
++	void ProgramLine(FossilPort& p);
++	void ResetUART(FossilPort& p);
++	void Schedule(FossilPort& p, bool busy);
++	void DoPump(FossilPort& p);
++	Bit16u Status(FossilPort& p);
++	bool Carrier(FossilPort& p) { return p.sp->getCD(); }
++	void SetMCR(FossilPort& p) { p.sp->Write_MCR(p.mcr); }
++	Bitu Index(FossilPort& p) { return (Bitu)(&p - ports); }
++	void Chain() { phys_writeb(Real2Phys(stub14) + STUB_CHAIN_FLAG, 1); }
++	Bit16u KeyPeek(bool& avail);
++	Bit16u KeyGet();
++	void FillInfo(FossilPort* p);
++};
++
++void FOSSIL_PumpEvent(Bitu val) { if (fossil) fossil->Pump(val); }
++void FOSSIL_TickHandler(void) { if (fossil) fossil->Tick(); }
++Bitu FOSSIL_Int14Handler(void) { return fossil ? fossil->Int14() : CBRET_NONE; }
++Bitu FOSSIL_Int1CHandler(void) { return fossil ? fossil->Int1C() : CBRET_NONE; }
++
++Fossil::Fossil(const FossilConfig& c) : cfg(c) {
++	for (Bitu i = 0; i < TICK_SLOTS; i++) tick_fn[i] = 0;
++
++	// INT 14h stub with the FOSSIL signature at offset 6
++	cb14.Allocate(&FOSSIL_Int14Handler, "FOSSIL Int 14");
++	stub14 = cb14.Get_RealPointer();
++	PhysPt s = Real2Phys(stub14);
++	old14 = RealGetVec(0x14);
++	static const Bit8u head[] = {0xEB, 0x07, 0x90, 0x90, 0x90, 0x90, 0x54, 0x19,
++	                             FOSSIL_MAX_FUNCTION, 0xFB, 0xFE, 0x38};
++	for (Bitu i = 0; i < sizeof(head); i++) phys_writeb(s + i, head[i]);
++	phys_writew(s + 12, cb14.Get_callback());
++	phys_writeb(s + 14, 0x2E); phys_writeb(s + 15, 0xF6); phys_writeb(s + 16, 0x06);
++	phys_writew(s + 17, (Bit16u)(RealOff(stub14) + STUB_CHAIN_FLAG));
++	phys_writeb(s + 19, 0x01);
++	phys_writeb(s + 20, 0x75); phys_writeb(s + 21, 0x01);
++	phys_writeb(s + 22, 0xCF);
++	phys_writeb(s + 23, 0xEA); phys_writed(s + 24, old14);
++	for (Bitu i = 28; i < 31; i++) phys_writeb(s + i, 0x90);
++	phys_writeb(s + STUB_CHAIN_FLAG, 0);
++	RealSetVec(0x14, stub14);
++
++	// INT 1Ch stub for the fn 16h timer tick chain (always chains on)
++	cb1c.Allocate(&FOSSIL_Int1CHandler, "FOSSIL Int 1C");
++	stub1c = cb1c.Get_RealPointer();
++	s = Real2Phys(stub1c);
++	old1c = RealGetVec(0x1C);
++	phys_writeb(s + 0, 0xFE); phys_writeb(s + 1, 0x38);
++	phys_writew(s + 2, cb1c.Get_callback());
++	phys_writeb(s + 4, 0xEA); phys_writed(s + 5, old1c);
++	RealSetVec(0x1C, stub1c);
++
++	// ID string for fn 1Bh, stored in a third (never executed) slot
++	cbid.Allocate(0, "FOSSIL ID");
++	idstr = cbid.Get_RealPointer();
++	s = Real2Phys(idstr);
++	for (Bitu i = 0; i < sizeof(FOSSIL_ID); i++) phys_writeb(s + i, (Bit8u)FOSSIL_ID[i]);
++
++	TIMER_AddTickHandler(&FOSSIL_TickHandler);
++
++	std::string list;
++	for (Bitu i = 0; i < 4; i++) {
++		if (!cfg.port_enabled[i]) continue;
++		if (!list.empty()) list += ",";
++		list += serial_comname[i];
++	}
++	LOG_MSG("FOSSIL: installed on INT 14h for %s (rx %u, tx %u bytes, speedup x%u%s)",
++	        list.empty() ? "no ports" : list.c_str(), (unsigned)cfg.rxsize,
++	        (unsigned)cfg.txsize, (unsigned)cfg.speedup,
++	        cfg.lockbaud ? ", locked baud" : "");
++}
++
++Fossil::~Fossil() {
++	TIMER_DelTickHandler(&FOSSIL_TickHandler);
++	PIC_RemoveEvents(&FOSSIL_PumpEvent);
++	for (Bitu i = 0; i < 4; i++) {
++		FossilPort& p = ports[i];
++		if (p.sp && serialports[i] == p.sp && p.sp->speedup != 1) {
++			p.sp->speedup = 1;
++			p.sp->changeLineProperties();
++		}
++	}
++	// Restore vectors only if nobody hooked on top of us
++	if (RealGetVec(0x14) == stub14) RealSetVec(0x14, old14);
++	if (RealGetVec(0x1C) == stub1c) RealSetVec(0x1C, old1c);
++}
++
++// ---------------------------------------------------------------- ports --
++
++FossilPort* Fossil::GetPort(Bit16u dx) {
++	if (dx > 3 || !cfg.port_enabled[dx]) return 0;
++	CSerial* sp = serialports[dx];
++	if (!sp) return 0;
++	FossilPort& p = ports[dx];
++	// [serial] may have been reconfigured and the object replaced
++	if (p.sp != sp) ResetPort(p, sp);
++	return &p;
++}
++
++void Fossil::ResetPort(FossilPort& p, CSerial* sp) {
++	PIC_RemoveSpecificEvents(&FOSSIL_PumpEvent, Index(p));
++	bool wd = p.watchdog;
++	p = FossilPort();
++	p.sp = sp;
++	p.rx.Resize(cfg.rxsize);
++	p.tx.Resize(cfg.txsize);
++	p.watchdog = wd;
++	p.last_cd = sp->getCD();
++}
++
++void Fossil::ProgramLine(FossilPort& p) {
++	static const Bit16u divisors[8] = {
++		6, 3,          // 000 19200, 001 38400
++		384, 192,      // 010 300,   011 600
++		96, 48,        // 100 1200,  101 2400
++		24, 12         // 110 4800,  111 9600
++	};
++	Bit16u div = cfg.lockbaud ? 1 : divisors[p.baudcode >> 5];
++	Bit8u c = p.baudcode;
++	Bit8u lcr = c & 0x07;                   // word length + stop bits
++	switch ((c >> 3) & 3) {
++	case 1: lcr |= 0x08; break;             // odd
++	case 3: lcr |= 0x18; break;             // even
++	default: break;                         // none
++	}
++	if (p.brk) lcr |= 0x40;
++	p.lcr = lcr;
++	p.sp->Write_LCR(0x80);                  // DLAB on
++	p.sp->Write_THR((Bit8u)(div & 0xff));
++	p.sp->Write_IER((Bit8u)(div >> 8));
++	p.sp->Write_LCR(lcr);                   // DLAB off
++}
++
++void Fossil::ResetUART(FossilPort& p) {
++	p.sp->Write_IER(0);                     // polled: no UART interrupts
++	p.sp->Write_FCR(0x07);                  // FIFO on, clear rx and tx
++	p.sp->Write_FCR(0x01);
++	SetMCR(p);
++	while (p.sp->Read_LSR() & 0x01) p.sp->Read_RHR();
++}
++
++void Fossil::Activate(FossilPort& p, bool reset) {
++	if (p.active && !reset) return;
++	if (reset || !p.active) {
++		p.rx.Clear(); p.tx.Clear();
++		p.overrun = false;
++		p.flow = 0;
++		p.remote_xoff = p.sent_xoff = p.rts_low = false;
++		p.pending_ctl = 0;
++		p.tx_disabled = false;
++		p.ctlck_check = p.ctlck_seen = false;
++		p.brk = false;
++	}
++	p.active = true;
++	p.mcr = 0x03;                           // raise DTR (and RTS)
++	p.sp->speedup = cfg.speedup;
++	ProgramLine(p);
++	ResetUART(p);
++	p.last_cd = Carrier(p);
++	Schedule(p, true);
++}
++
++void Fossil::Release(FossilPort& p) {
++	// Deinit: stop servicing once pending output has drained. DTR unchanged.
++	p.active = false;
++	Schedule(p, true);
++}
++
++void Fossil::Schedule(FossilPort& p, bool busy) {
++	if (p.pumping) return;
++	float iv = 1.0f;
++	if (busy) {
++		// refill the 16-byte FIFO a little before it runs dry
++		iv = p.sp->bytetime * (float)(UART_FIFO - 4);
++		if (iv < 0.02f) iv = 0.02f;
++		if (iv > 1.0f) iv = 1.0f;
++	}
++	PIC_AddEvent(&FOSSIL_PumpEvent, iv, Index(p));
++	p.pumping = true;
++}
++
++void Fossil::Pump(Bitu idx) {
++	if (idx > 3) return;
++	FossilPort& p = ports[idx];
++	p.pumping = false;
++	if (!p.sp || serialports[idx] != p.sp) return;
++	DoPump(p);
++	bool busy = !p.tx.Empty() || !(p.sp->Read_LSR() & 0x40);
++	if (p.active || busy) {
++		Schedule(p, busy || p.pending_ctl);
++	} else if (p.sp->speedup != 1) {
++		p.sp->speedup = 1;                  // fully released
++		p.sp->changeLineProperties();
++	}
++}
++
++void Fossil::DoPump(FossilPort& p) {
++	CSerial* sp = p.sp;
++	// receive: UART FIFO -> rx ring
++	for (Bitu guard = 0; guard < 64 && (sp->Read_LSR() & 0x01); guard++) {
++		Bit8u b = (Bit8u)sp->Read_RHR();
++		if ((p.flow & 0x01) && (b == 0x13 || b == 0x11)) {
++			p.remote_xoff = (b == 0x13);
++			continue;
++		}
++		if (p.ctlck_check && (b == 0x03 || b == 0x0B)) {
++			p.ctlck_seen = true;
++			continue;
++		}
++		if (!p.rx.Push(b)) p.overrun = true;
++	}
++	// receive flow control
++	Bitu hi = p.rx.Capacity() * 3 / 4, lo = p.rx.Capacity() / 4;
++	if (p.flow & 0x02) {
++		if (!p.rts_low && p.rx.Size() >= hi) { p.rts_low = true; p.mcr &= ~0x02; SetMCR(p); }
++		else if (p.rts_low && p.rx.Size() <= lo) { p.rts_low = false; p.mcr |= 0x02; SetMCR(p); }
++	}
++	if (p.flow & 0x08) {
++		if (!p.sent_xoff && p.rx.Size() >= hi) { p.sent_xoff = true; p.pending_ctl = 0x13; }
++		else if (p.sent_xoff && p.rx.Size() <= lo) { p.sent_xoff = false; p.pending_ctl = 0x11; }
++	}
++	// transmit: tx ring -> UART FIFO (only when the FIFO is empty, so we
++	// can always write a full FIFO's worth without overflowing it)
++	if (!(sp->Read_LSR() & 0x20) || p.brk) return;
++	Bitu room = UART_FIFO;
++	if (p.pending_ctl) { sp->Write_THR(p.pending_ctl); p.pending_ctl = 0; room--; }
++	bool may = !p.tx_disabled && !p.remote_xoff && (!(p.flow & 0x02) || sp->getCTS());
++	while (may && room && !p.tx.Empty()) { sp->Write_THR(p.tx.Pop()); room--; }
++}
++
++Bit16u Fossil::Status(FossilPort& p) {
++	Bit8u ah = 0, al = 0x08;                // AL bit 3 is always set
++	if (!p.rx.Empty()) ah |= 0x01;          // RDA
++	if (p.overrun) { ah |= 0x02; p.overrun = false; }
++	if (!p.tx.Full()) ah |= 0x20;           // THRE: room in output buffer
++	if (p.tx.Empty() && !p.pending_ctl && (p.sp->Read_LSR() & 0x40))
++		ah |= 0x40;                         // TSRE: output completely sent
++	if (p.sp->getCTS()) al |= 0x10;
++	if (p.sp->getDSR()) al |= 0x20;
++	if (p.sp->getRI())  al |= 0x40;
++	if (Carrier(p))     al |= 0x80;         // DCD
++	return (Bit16u)((ah << 8) | al);
++}
++
++void Fossil::Tick() {
++	for (Bitu i = 0; i < 4; i++) {
++		FossilPort& p = ports[i];
++		if (!p.sp || serialports[i] != p.sp) continue;
++		bool cd = p.sp->getCD();
++		if (p.watchdog && cfg.watchdog && p.last_cd && !cd) {
++			LOG_MSG("FOSSIL: carrier lost on %s with watchdog enabled, exiting",
++			        serial_comname[i]);
++			p.last_cd = cd;
++			throw 1;                        // same clean exit as the killswitch
++		}
++		p.last_cd = cd;
++	}
++}
++
++// ------------------------------------------------------------- keyboard --
++
++Bit16u Fossil::KeyPeek(bool& avail) {
++	Bit16u head = real_readw(0x40, 0x1A), tail = real_readw(0x40, 0x1C);
++	avail = head != tail;
++	return avail ? real_readw(0x40, head) : 0xFFFF;
++}
++
++Bit16u Fossil::KeyGet() {
++	bool avail;
++	Bit16u key;
++	for (;;) {
++		key = KeyPeek(avail);
++		if (avail) break;
++		CALLBACK_Idle();
++	}
++	Bit16u head = real_readw(0x40, 0x1A) + 2;
++	if (head >= real_readw(0x40, 0x82)) head = real_readw(0x40, 0x80);
++	real_writew(0x40, 0x1A, head);
++	if ((key & 0xff) == 0x03 && ctlc_flag) {
++		PhysPt f = Real2Phys(ctlc_flag);
++		mem_writeb(f, mem_readb(f) + 1);
++	}
++	return key;
++}
++
++// ---------------------------------------------------------- driver info --
++
++void Fossil::FillInfo(FossilPort* p) {
++	Bit8u info[19];
++	Bit16u cols = real_readw(0x40, 0x4A);
++	Bit8u rows = real_readb(0x40, 0x84) + 1;
++	if (rows < 2) rows = 25;
++	Bit16u ib = 0, ifree = 0, ob = 0, ofree = 0;
++	Bit8u baud = DEFAULT_BAUDCODE;
++	if (p) {
++		ib = (Bit16u)p->rx.Capacity(); ifree = (Bit16u)p->rx.Free();
++		ob = (Bit16u)p->tx.Capacity(); ofree = (Bit16u)p->tx.Free();
++		baud = p->baudcode;
++	}
++	info[0] = sizeof(info); info[1] = 0;
++	info[2] = FOSSIL_SPEC_REV;
++	info[3] = FOSSIL_DRIVER_REV;
++	info[4] = (Bit8u)(RealOff(idstr) & 0xff); info[5] = (Bit8u)(RealOff(idstr) >> 8);
++	info[6] = (Bit8u)(RealSeg(idstr) & 0xff); info[7] = (Bit8u)(RealSeg(idstr) >> 8);
++	info[8]  = (Bit8u)(ib & 0xff);    info[9]  = (Bit8u)(ib >> 8);
++	info[10] = (Bit8u)(ifree & 0xff); info[11] = (Bit8u)(ifree >> 8);
++	info[12] = (Bit8u)(ob & 0xff);    info[13] = (Bit8u)(ob >> 8);
++	info[14] = (Bit8u)(ofree & 0xff); info[15] = (Bit8u)(ofree >> 8);
++	info[16] = (Bit8u)cols;
++	info[17] = rows;
++	info[18] = baud;
++	Bitu n = reg_cx < sizeof(info) ? reg_cx : sizeof(info);
++	for (Bitu i = 0; i < n; i++)
++		mem_writeb(PhysMake(SegValue(es), (Bit16u)(reg_di + i)), info[i]);
++	reg_ax = (Bit16u)n;
++}
++
++// ------------------------------------------------------------- dispatch --
++
++Bitu Fossil::Int14() {
++	phys_writeb(Real2Phys(stub14) + STUB_CHAIN_FLAG, 0);
++	const Bit8u fn = reg_ah;
++
++	// Functions that do not use a port
++	switch (fn) {
++	case 0x07:                              // timer tick parameters
++		reg_al = 0x1C; reg_ah = 18; reg_dx = 55;
++		return CBRET_NONE;
++	case 0x0D: {                            // keyboard read, no wait
++		bool avail;
++		reg_ax = KeyPeek(avail);
++		return CBRET_NONE;
++	}
++	case 0x0E:                              // keyboard read, wait
++		reg_ax = KeyGet();
++		return CBRET_NONE;
++	case 0x11: {                            // set cursor position
++		INT10_SetCursorPos(reg_dh, reg_dl, real_readb(0x40, 0x62));
++		return CBRET_NONE;
++	}
++	case 0x12: {                            // get cursor position
++		Bit8u page = real_readb(0x40, 0x62);
++		reg_dl = real_readb(0x40, 0x50 + page * 2);
++		reg_dh = real_readb(0x40, 0x50 + page * 2 + 1);
++		return CBRET_NONE;
++	}
++	case 0x13: {                            // write char via DOS (ANSI)
++		Bit8u c = reg_al;
++		Bit16u n = 1;
++		Bit16u save_ax = reg_ax;
++		DOS_WriteFile(STDOUT, &c, &n);
++		reg_ax = save_ax;
++		return CBRET_NONE;
++	}
++	case 0x15:                              // write char via BIOS
++		INT10_TeletypeOutput(reg_al, 7);
++		return CBRET_NONE;
++	case 0x16: {                            // timer tick chain add/remove
++		RealPt fp = RealMake(SegValue(es), reg_dx);
++		reg_ax = 0xFFFF;
++		for (Bitu i = 0; i < TICK_SLOTS; i++) {
++			if (reg_al == 1 && tick_fn[i] == 0) { tick_fn[i] = fp; reg_ax = 0; break; }
++			if (reg_al == 0 && tick_fn[i] == fp) { tick_fn[i] = 0; reg_ax = 0; break; }
++		}
++		return CBRET_NONE;
++	}
++	case 0x17:                              // reboot -> end the session
++		LOG_MSG("FOSSIL: reboot requested (fn 17h), exiting");
++		throw 1;
++	case 0x7E: case 0x7F:                   // external applications: not supported
++		reg_bl = reg_al; reg_bh = 0; reg_ax = 0x1954;
++		return CBRET_NONE;
++	default:
++		break;
++	}
++
++	// Dummy port 00FFh: succeed without doing anything
++	if (reg_dx == 0x00FF) {
++		if (fn == 0x04) { reg_ax = 0x1954; reg_bl = FOSSIL_MAX_FUNCTION; reg_bh = FOSSIL_SPEC_REV; }
++		else if (fn == 0x1B) FillInfo(0);
++		return CBRET_NONE;
++	}
++
++	FossilPort* pp = GetPort(reg_dx);
++	if (!pp) { Chain(); return CBRET_NONE; }    // not ours: BIOS handles it
++	FossilPort& p = *pp;
++	const Bitu idx = Index(p);
++
++	switch (fn) {
++	case 0x00:                              // set baud rate / line settings
++		p.baudcode = reg_al;
++		if (p.active) ProgramLine(p);
++		reg_ax = Status(p);
++		break;
++	case 0x01:                              // transmit with wait
++		Activate(p, false);
++		while (p.tx.Full()) {
++			DoPump(p);
++			if (!p.tx.Full() || !Carrier(p)) break;
++			CALLBACK_Idle();
++			if (serialports[idx] != p.sp) return CBRET_NONE;
++		}
++		p.tx.Push(reg_al);
++		DoPump(p);
++		reg_ax = Status(p);
++		break;
++	case 0x02:                              // receive with wait
++		Activate(p, false);
++		DoPump(p);
++		while (p.rx.Empty()) {
++			CALLBACK_Idle();
++			if (serialports[idx] != p.sp) { reg_ax = 0; return CBRET_NONE; }
++			DoPump(p);
++		}
++		reg_ah = 0;
++		reg_al = p.rx.Pop();
++		break;
++	case 0x03:                              // status
++		if (p.active) DoPump(p);
++		reg_ax = Status(p);
++		break;
++	case 0x04:                              // initialize
++		Activate(p, true);
++		if (reg_bx == 0x4F50) ctlc_flag = RealMake(SegValue(es), reg_cx);
++		reg_ax = 0x1954;
++		reg_bl = FOSSIL_MAX_FUNCTION;
++		reg_bh = FOSSIL_SPEC_REV;
++		break;
++	case 0x05:                              // deinitialize
++		p.brk = false;
++		if (p.active) { p.sp->Write_LCR(p.lcr & ~0x40); Release(p); }
++		break;
++	case 0x06:                              // raise/lower DTR
++		if (reg_al) p.mcr |= 0x01; else p.mcr &= ~0x01;
++		SetMCR(p);
++		break;
++	case 0x08:                              // flush (wait until sent)
++		if (!p.active) break;
++		for (;;) {
++			DoPump(p);
++			if (p.tx.Empty() && !p.pending_ctl && (p.sp->Read_LSR() & 0x40)) break;
++			if (!Carrier(p)) break;
++			CALLBACK_Idle();
++			if (serialports[idx] != p.sp) return CBRET_NONE;
++		}
++		break;
++	case 0x09:                              // purge output
++		p.tx.Clear();
++		if (p.active) p.sp->Write_FCR(0x05);
++		break;
++	case 0x0A:                              // purge input
++		p.rx.Clear();
++		p.overrun = false;
++		if (p.active) {
++			p.sp->Write_FCR(0x03);
++			if (p.sent_xoff) { p.sent_xoff = false; p.pending_ctl = 0x11; }
++			if (p.rts_low) { p.rts_low = false; p.mcr |= 0x02; SetMCR(p); }
++		}
++		break;
++	case 0x0B:                              // transmit, no wait
++		Activate(p, false);
++		DoPump(p);
++		reg_ax = p.tx.Push(reg_al) ? 1 : 0;
++		DoPump(p);
++		break;
++	case 0x0C:                              // peek
++		if (p.active) DoPump(p);
++		reg_ax = p.rx.Empty() ? 0xFFFF : p.rx.Peek();
++		break;
++	case 0x0F:                              // flow control
++		p.flow = reg_al & 0x0B;
++		if (!(p.flow & 0x01)) p.remote_xoff = false;
++		if (!(p.flow & 0x02) && p.rts_low) { p.rts_low = false; p.mcr |= 0x02; SetMCR(p); }
++		if (!(p.flow & 0x08) && p.sent_xoff) { p.sent_xoff = false; p.pending_ctl = 0x11; }
++		break;
++	case 0x10:                              // ^C/^K checking, transmitter on/off
++		p.ctlck_check = (reg_al & 0x01) != 0;
++		p.tx_disabled = (reg_al & 0x02) != 0;
++		reg_ax = p.ctlck_seen ? 1 : 0;
++		p.ctlck_seen = false;
++		break;
++	case 0x14:                              // watchdog
++		p.watchdog = reg_al != 0;
++		p.last_cd = Carrier(p);
++		break;
++	case 0x18: {                            // block read
++		if (p.active) DoPump(p);
++		Bitu n = 0;
++		while (n < reg_cx && !p.rx.Empty()) {
++			mem_writeb(PhysMake(SegValue(es), (Bit16u)(reg_di + n)), p.rx.Pop());
++			n++;
++		}
++		if (p.active) DoPump(p);
++		reg_ax = (Bit16u)n;
++		break;
++	}
++	case 0x19: {                            // block write
++		Activate(p, false);
++		DoPump(p);
++		Bitu n = 0;
++		while (n < reg_cx && !p.tx.Full()) {
++			p.tx.Push(mem_readb(PhysMake(SegValue(es), (Bit16u)(reg_di + n))));
++			n++;
++		}
++		DoPump(p);
++		reg_ax = (Bit16u)n;
++		break;
++	}
++	case 0x1A:                              // break on/off
++		p.brk = reg_al != 0;
++		p.remote_xoff = false;
++		p.sp->Write_LCR(p.brk ? (p.lcr | 0x40) : (p.lcr & ~0x40));
++		p.lcr = p.brk ? (p.lcr | 0x40) : (p.lcr & ~0x40);
++		break;
++	case 0x1B:                              // driver information
++		FillInfo(&p);
++		break;
++	default:                                // unknown: registers unchanged
++		break;
++	}
++	return CBRET_NONE;
++}
++
++Bitu Fossil::Int1C() {
++	for (Bitu i = 0; i < TICK_SLOTS; i++) {
++		if (!tick_fn[i]) continue;
++		CALLBACK_RunRealFar(RealSeg(tick_fn[i]), RealOff(tick_fn[i]));
++	}
++	return CBRET_NONE;
++}
++
++bool ParsePorts(const char* s, bool out[4]) {
++	std::string v(s);
++	for (size_t i = 0; i < v.size(); i++) v[i] = (char)tolower((unsigned char)v[i]);
++	for (Bitu i = 0; i < 4; i++) out[i] = false;
++	if (v.empty() || v == "all") {
++		for (Bitu i = 0; i < 4; i++) out[i] = true;
++		return true;
++	}
++	bool any = false;
++	for (size_t i = 0; i < v.size(); i++) {
++		char c = v[i];
++		if (c >= '1' && c <= '4') { out[c - '1'] = true; any = true; }
++	}
++	return any;
++}
++
++void FOSSIL_Shutdown(Section* /*sec*/) {
++	delete fossil;
++	fossil = 0;
++}
++
++} // namespace
++
++void FOSSIL_Init(Section* sec) {
++	Section_prop* section = static_cast<Section_prop*>(sec);
++	if (!section->Get_bool("enabled")) return;
++
++	FossilConfig c;
++	if (!ParsePorts(section->Get_string("ports"), c.port_enabled)) {
++		LOG_MSG("FOSSIL: invalid ports= value '%s', using all",
++		        section->Get_string("ports"));
++		ParsePorts("all", c.port_enabled);
++	}
++	c.rxsize   = (Bitu)section->Get_int("rxbuffer");
++	c.txsize   = (Bitu)section->Get_int("txbuffer");
++	c.speedup  = (Bitu)section->Get_int("speedup");
++	c.lockbaud = section->Get_bool("lockbaud");
++	c.watchdog = section->Get_bool("watchdog");
++	if (c.speedup < 1) c.speedup = 1;
++
++	fossil = new Fossil(c);
++	sec->AddDestroyFunction(&FOSSIL_Shutdown, false);
++}
+diff --git a/src/hardware/serialport/misc_util.cpp b/src/hardware/serialport/misc_util.cpp
+index 7f2c9ce..35b7038 100644
+--- a/src/hardware/serialport/misc_util.cpp
++++ b/src/hardware/serialport/misc_util.cpp
+@@ -157,7 +157,8 @@ TCPClientSocket::TCPClientSocket(const char* destination, Bit16u port) {
+ }
+ 
+ TCPClientSocket::~TCPClientSocket() {
+-	
++	// send what is still buffered (e.g. a door's last output before exit)
++	if(isopen && mysock && sendbuffer) FlushBuffer();
+ 	if(sendbuffer) delete [] sendbuffer;
+ #ifdef NATIVESOCKETS
+ 	if(nativetcpstruct) delete [] nativetcpstruct;
+diff --git a/src/hardware/serialport/nullmodem.cpp b/src/hardware/serialport/nullmodem.cpp
+index c234924..7a3f514 100644
+--- a/src/hardware/serialport/nullmodem.cpp
++++ b/src/hardware/serialport/nullmodem.cpp
+@@ -122,6 +122,7 @@ CNullModem::CNullModem(Bitu id, CommandLine* cmd):CSerial (id, cmd) {
+ #if SERIAL_DEBUG
+ 					log_ser(dbg_aux,"Nullmodem: Connected to %s",peernamebuf);
+ #endif
++					rx_state=N_RX_IDLE;	// upstream bug: was left at N_RX_DISC, so nothing was ever received
+ 					setEvent(SERIAL_POLLING_EVENT, 1);
+ 
+ 					CSerial::Init_Registers ();
+@@ -234,6 +235,7 @@ void CNullModem::ClientConnect(){
+ 	if(!transparent) setRTSDTR(getRTS(), getDTR());
+ 	rx_state=N_RX_IDLE;
+ 	LOG_MSG("Serial%d: Connected to %s",idnumber+1,peernamebuf);
++	setCD(true);	// carrier present while connected
+ 	setEvent(SERIAL_POLLING_EVENT, 1);
+ }
+ 
+@@ -246,6 +248,7 @@ void CNullModem::Disconnect() {
+ 	clientsocket=0;
+ 	setDSR(false);
+ 	setCTS(false);
++	setCD(false);	// carrier lost (FOSSIL/door hangup detection)
+ 	if(serverport) {
+ 		serversocket = new TCPServerSocket(serverport);
+ 		if(serversocket->isopen) 
+@@ -396,6 +399,7 @@ void CNullModem::handleUpperEvent(Bit16u type) {
+ 				// we don't accept further connections
+ 				delete serversocket;
+ 				serversocket=0;
++				setCD(true);	// carrier present while connected
+ 
+ 				// transmit the line status
+ 				setRTSDTR(getRTS(), getDTR());
+diff --git a/src/hardware/serialport/serialport.cpp b/src/hardware/serialport/serialport.cpp
+index 1fd1f2d..ae6f7d3 100644
+--- a/src/hardware/serialport/serialport.cpp
++++ b/src/hardware/serialport/serialport.cpp
+@@ -225,6 +225,7 @@ void CSerial::changeLineProperties() {
+ 	bytetime=bitlen*(float)(1+5+1);		// startbit + minimum length + stopbit
+ 	bytetime+= bitlen*(float)(LCR&0x3); // databits
+ 	if(LCR&0x4) bytetime+=bitlen;		// stopbit
++	if(speedup>1) bytetime/=(float)speedup;	// FOSSIL speedup
+ 
+ #if SERIAL_DEBUG
+ 	const char* const dbgtext[]={"none","odd","none","even","none","mark","none","space"};
+@@ -1070,6 +1071,7 @@ void CSerial::Init_Registers () {
+ 
+ CSerial::CSerial(Bitu id, CommandLine* cmd) {
+ 	idnumber=id;
++	speedup=1;
+ 	Bit16u base = serial_baseaddr[id];
+ 
+ 	irq = serial_defaultirq[id];
+diff --git a/src/hardware/telnetconsole.cpp b/src/hardware/telnetconsole.cpp
+new file mode 100644
+index 0000000..4af3e38
+--- /dev/null
++++ b/src/hardware/telnetconsole.cpp
+@@ -0,0 +1,499 @@
++/*
++ *  telnetconsole.cpp - serve the DOSBox text-mode screen over telnet (Linux)
++ *
++ *  Copyright (C) 2026  <YOUR NAME>
++ *
++ *  This program is free software; you can redistribute it and/or modify
++ *  it under the terms of the GNU General Public License as published by
++ *  the Free Software Foundation; either version 2 of the License, or
++ *  (at your option) any later version.
++ *
++ *  This program is distributed in the hope that it will be useful,
++ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
++ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ *  GNU General Public License for more details.
++ *
++ *  Screen: scrapes B800:0000 (or B000:0000 in mode 7), diffs against a shadow
++ *          buffer and sends ANSI + UTF-8 (CP437 translated).
++ *  Input:  telnet bytes / ANSI escape sequences -> real scancodes via
++ *          KEYBOARD_AddKey, so programs reading port 60h/INT 9 work too.
++ *
++ *  See README.md ("How it works" / "Porting") for architecture notes.
++ */
++#include "dosbox.h"
++#include "setup.h"
++#include "mem.h"
++#include "timer.h"
++#include "keyboard.h"
++
++#include <stdint.h>
++#include <string.h>
++#include <stdio.h>
++#include <errno.h>
++#include <string>
++#include <vector>
++#include <deque>
++#include <utility>
++
++#include <unistd.h>
++#include <fcntl.h>
++#include <sys/socket.h>
++#include <netinet/in.h>
++#include <netinet/tcp.h>
++#include <arpa/inet.h>
++
++/* ---------------------------------------------------------------- CP437 -- */
++
++static const uint16_t cp437_lo[32] = {
++	0x0020,0x263A,0x263B,0x2665,0x2666,0x2663,0x2660,0x2022,
++	0x25D8,0x25CB,0x25D9,0x2642,0x2640,0x266A,0x266B,0x263C,
++	0x25BA,0x25C4,0x2195,0x203C,0x00B6,0x00A7,0x25AC,0x21A8,
++	0x2191,0x2193,0x2192,0x2190,0x221F,0x2194,0x25B2,0x25BC
++};
++
++static const uint16_t cp437_hi[128] = {
++	0x00C7,0x00FC,0x00E9,0x00E2,0x00E4,0x00E0,0x00E5,0x00E7,
++	0x00EA,0x00EB,0x00E8,0x00EF,0x00EE,0x00EC,0x00C4,0x00C5,
++	0x00C9,0x00E6,0x00C6,0x00F4,0x00F6,0x00F2,0x00FB,0x00F9,
++	0x00FF,0x00D6,0x00DC,0x00A2,0x00A3,0x00A5,0x20A7,0x0192,
++	0x00E1,0x00ED,0x00F3,0x00FA,0x00F1,0x00D1,0x00AA,0x00BA,
++	0x00BF,0x2310,0x00AC,0x00BD,0x00BC,0x00A1,0x00AB,0x00BB,
++	0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,
++	0x2555,0x2563,0x2551,0x2557,0x255D,0x255C,0x255B,0x2510,
++	0x2514,0x2534,0x252C,0x251C,0x2500,0x253C,0x255E,0x255F,
++	0x255A,0x2554,0x2569,0x2566,0x2560,0x2550,0x256C,0x2567,
++	0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256B,
++	0x256A,0x2518,0x250C,0x2588,0x2584,0x258C,0x2590,0x2580,
++	0x03B1,0x00DF,0x0393,0x03C0,0x03A3,0x03C3,0x00B5,0x03C4,
++	0x03A6,0x0398,0x03A9,0x03B4,0x221E,0x03C6,0x03B5,0x2229,
++	0x2261,0x00B1,0x2265,0x2264,0x2320,0x2321,0x00F7,0x2248,
++	0x00B0,0x2219,0x00B7,0x221A,0x207F,0x00B2,0x25A0,0x00A0
++};
++
++static uint16_t CP437ToUnicode(uint8_t c) {
++	if (c < 0x20) return cp437_lo[c];
++	if (c < 0x7F) return c;
++	if (c == 0x7F) return 0x2302;
++	return cp437_hi[c - 0x80];
++}
++
++static void AppendUTF8(std::string& s, uint16_t u) {
++	if (u < 0x80) {
++		s += (char)u;
++	} else if (u < 0x800) {
++		s += (char)(0xC0 | (u >> 6));
++		s += (char)(0x80 | (u & 0x3F));
++	} else {
++		s += (char)(0xE0 | (u >> 12));
++		s += (char)(0x80 | ((u >> 6) & 0x3F));
++		s += (char)(0x80 | (u & 0x3F));
++	}
++}
++
++/* ------------------------------------------------------------- Keyboard -- */
++
++enum { M_SHIFT = 1, M_ALT = 2, M_CTRL = 4 };
++
++static const KBD_KEYS kLetters[26] = {
++	KBD_a,KBD_b,KBD_c,KBD_d,KBD_e,KBD_f,KBD_g,KBD_h,KBD_i,KBD_j,KBD_k,KBD_l,KBD_m,
++	KBD_n,KBD_o,KBD_p,KBD_q,KBD_r,KBD_s,KBD_t,KBD_u,KBD_v,KBD_w,KBD_x,KBD_y,KBD_z
++};
++static const KBD_KEYS kDigits[10] = {
++	KBD_0,KBD_1,KBD_2,KBD_3,KBD_4,KBD_5,KBD_6,KBD_7,KBD_8,KBD_9
++};
++
++struct SymKey { char c; KBD_KEYS k; int mods; };
++static const SymKey kSymbols[] = {
++	{' ',KBD_space,0},
++	{'-',KBD_minus,0},        {'_',KBD_minus,M_SHIFT},
++	{'=',KBD_equals,0},       {'+',KBD_equals,M_SHIFT},
++	{'[',KBD_leftbracket,0},  {'{',KBD_leftbracket,M_SHIFT},
++	{']',KBD_rightbracket,0}, {'}',KBD_rightbracket,M_SHIFT},
++	{'\\',KBD_backslash,0},   {'|',KBD_backslash,M_SHIFT},
++	{';',KBD_semicolon,0},    {':',KBD_semicolon,M_SHIFT},
++	{'\'',KBD_quote,0},       {'"',KBD_quote,M_SHIFT},
++	{',',KBD_comma,0},        {'<',KBD_comma,M_SHIFT},
++	{'.',KBD_period,0},       {'>',KBD_period,M_SHIFT},
++	{'/',KBD_slash,0},        {'?',KBD_slash,M_SHIFT},
++	{'`',KBD_grave,0},        {'~',KBD_grave,M_SHIFT},
++	{'!',KBD_1,M_SHIFT}, {'@',KBD_2,M_SHIFT}, {'#',KBD_3,M_SHIFT},
++	{'$',KBD_4,M_SHIFT}, {'%',KBD_5,M_SHIFT}, {'^',KBD_6,M_SHIFT},
++	{'&',KBD_7,M_SHIFT}, {'*',KBD_8,M_SHIFT}, {'(',KBD_9,M_SHIFT},
++	{')',KBD_0,M_SHIFT}
++};
++
++/* -------------------------------------------------------------- Console -- */
++
++class TelnetConsole {
++public:
++	TelnetConsole(int port, bool brightbg);
++	~TelnetConsole();
++	void Tick();
++
++private:
++	enum TState { TS_DATA, TS_IAC, TS_OPT, TS_SB, TS_SB_IAC };
++
++	int listen_fd, client_fd;
++	bool brightbg;
++	std::string out;
++
++	std::vector<uint16_t> shadow;
++	int sh_mode, sh_cols, sh_rows;
++	int last_attr, cur_r, cur_c, cur_vis;
++	bool force;
++	unsigned ticks;
++
++	TState ts;
++	bool after_cr;
++	std::string esc;
++	unsigned esc_age;
++	std::deque<std::pair<KBD_KEYS,bool> > keyq;
++	unsigned key_wait;
++
++	void Accept();
++	void Disconnect();
++	void Flush();
++	void ReadInput();
++	void TelnetByte(uint8_t b);
++	void InputByte(uint8_t b);
++	void HandleSeq();
++	void TypeChar(uint8_t c, int mods);
++	void Q(KBD_KEYS k, bool down) { keyq.push_back(std::make_pair(k, down)); }
++	void Tap(KBD_KEYS k, int mods);
++	void Render();
++	void SetAttr(uint8_t a);
++};
++
++TelnetConsole::TelnetConsole(int port, bool bbg)
++	: listen_fd(-1), client_fd(-1), brightbg(bbg),
++	  sh_mode(-1), sh_cols(0), sh_rows(0),
++	  last_attr(-1), cur_r(-1), cur_c(-1), cur_vis(-1),
++	  force(true), ticks(0), ts(TS_DATA), after_cr(false),
++	  esc_age(0), key_wait(0) {
++	listen_fd = socket(AF_INET, SOCK_STREAM, 0);
++	if (listen_fd < 0) { LOG_MSG("TELNETCON: socket() failed"); return; }
++	int one = 1;
++	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
++
++	struct sockaddr_in a;
++	memset(&a, 0, sizeof(a));
++	a.sin_family = AF_INET;
++	a.sin_port = htons((uint16_t)port);
++	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* localhost only */
++
++	if (bind(listen_fd, (struct sockaddr*)&a, sizeof(a)) < 0 ||
++	    listen(listen_fd, 1) < 0) {
++		LOG_MSG("TELNETCON: cannot listen on 127.0.0.1:%d (%s)", port, strerror(errno));
++		close(listen_fd); listen_fd = -1; return;
++	}
++	fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL) | O_NONBLOCK);
++	LOG_MSG("TELNETCON: listening on 127.0.0.1:%d", port);
++}
++
++TelnetConsole::~TelnetConsole() {
++	if (client_fd >= 0) close(client_fd);
++	if (listen_fd >= 0) close(listen_fd);
++}
++
++void TelnetConsole::Accept() {
++	if (listen_fd < 0) return;
++	int fd = accept(listen_fd, 0, 0);
++	if (fd < 0) return;
++	if (client_fd >= 0) close(client_fd);   /* newest connection wins */
++	client_fd = fd;
++	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
++	int one = 1;
++	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
++
++	/* IAC WILL ECHO, IAC WILL SGA, IAC DO SGA, IAC DONT LINEMODE
++	   -> puts the client in character-at-a-time mode */
++	static const unsigned char neg[] = {
++		255,251,1, 255,251,3, 255,253,3, 255,254,34
++	};
++	out.assign((const char*)neg, sizeof(neg));
++
++	ts = TS_DATA; after_cr = false; esc.clear();
++	sh_mode = -1; force = true;
++	LOG_MSG("TELNETCON: client connected");
++}
++
++void TelnetConsole::Disconnect() {
++	if (client_fd >= 0) close(client_fd);
++	client_fd = -1;
++	out.clear();
++	LOG_MSG("TELNETCON: client disconnected");
++}
++
++void TelnetConsole::Flush() {
++	while (!out.empty() && client_fd >= 0) {
++		ssize_t n = send(client_fd, out.data(), out.size(), MSG_NOSIGNAL);
++		if (n > 0) { out.erase(0, (size_t)n); continue; }
++		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
++		Disconnect(); return;
++	}
++	if (out.size() > (1u << 20)) {   /* client not keeping up: resync */
++		out.clear(); force = true;
++	}
++}
++
++/* ---------------------------------------------------------------- Input -- */
++
++void TelnetConsole::ReadInput() {
++	uint8_t buf[512];
++	ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
++	if (n == 0) { Disconnect(); return; }
++	if (n < 0) {
++		if (errno != EAGAIN && errno != EWOULDBLOCK) Disconnect();
++		return;
++	}
++	for (ssize_t i = 0; i < n; i++) TelnetByte(buf[i]);
++}
++
++void TelnetConsole::TelnetByte(uint8_t b) {
++	switch (ts) {
++	case TS_DATA:
++		if (b == 255) { ts = TS_IAC; return; }
++		if (after_cr && (b == 0 || b == 10)) { after_cr = false; return; }
++		after_cr = (b == 13);
++		InputByte(b);
++		return;
++	case TS_IAC:
++		if (b == 255)                { ts = TS_DATA; InputByte(255); }
++		else if (b >= 251 && b <= 254) ts = TS_OPT;   /* WILL/WONT/DO/DONT x */
++		else if (b == 250)             ts = TS_SB;
++		else                           ts = TS_DATA;
++		return;
++	case TS_OPT:    ts = TS_DATA; return;
++	case TS_SB:     if (b == 255) ts = TS_SB_IAC; return;
++	case TS_SB_IAC: ts = (b == 240) ? TS_DATA : TS_SB; return;
++	}
++}
++
++void TelnetConsole::InputByte(uint8_t b) {
++	if (esc.empty()) {
++		if (b == 27) { esc = "\x1b"; esc_age = 0; }
++		else TypeChar(b, 0);
++		return;
++	}
++	esc += (char)b;
++	esc_age = 0;
++	if (esc.size() == 2) {
++		if (b == '[' || b == 'O') return;              /* CSI / SS3 */
++		esc.clear();
++		if (b == 27) { Tap(KBD_esc, 0); esc = "\x1b"; }
++		else TypeChar(b, M_ALT);                       /* ESC x = Alt+x */
++		return;
++	}
++	if (b >= 0x40 && b <= 0x7E) { HandleSeq(); esc.clear(); }
++	else if (esc.size() > 16) esc.clear();
++}
++
++void TelnetConsole::HandleSeq() {
++	char f = esc[esc.size() - 1];
++	std::string p = esc.substr(2, esc.size() - 3);
++	int p1 = 1, mod = 1;
++	if (!p.empty()) sscanf(p.c_str(), "%d;%d", &p1, &mod);
++	int mods = (mod > 1) ? ((mod - 1) & 7) : 0;   /* xterm: 1=shift 2=alt 4=ctrl */
++
++	KBD_KEYS k = KBD_NONE;
++	switch (f) {
++	case 'A': k = KBD_up; break;
++	case 'B': k = KBD_down; break;
++	case 'C': k = KBD_right; break;
++	case 'D': k = KBD_left; break;
++	case 'H': k = KBD_home; break;
++	case 'F': k = KBD_end; break;
++	case 'P': k = KBD_f1; break;
++	case 'Q': k = KBD_f2; break;
++	case 'R': k = KBD_f3; break;
++	case 'S': k = KBD_f4; break;
++	case 'Z': k = KBD_tab; mods |= M_SHIFT; break;
++	case '~':
++		switch (p1) {
++		case 1: case 7: k = KBD_home; break;
++		case 2:  k = KBD_insert; break;
++		case 3:  k = KBD_delete; break;
++		case 4: case 8: k = KBD_end; break;
++		case 5:  k = KBD_pageup; break;
++		case 6:  k = KBD_pagedown; break;
++		case 11: k = KBD_f1; break;
++		case 12: k = KBD_f2; break;
++		case 13: k = KBD_f3; break;
++		case 14: k = KBD_f4; break;
++		case 15: k = KBD_f5; break;
++		case 17: k = KBD_f6; break;
++		case 18: k = KBD_f7; break;
++		case 19: k = KBD_f8; break;
++		case 20: k = KBD_f9; break;
++		case 21: k = KBD_f10; break;
++		case 23: k = KBD_f11; break;
++		case 24: k = KBD_f12; break;
++		}
++		break;
++	}
++	if (k != KBD_NONE) Tap(k, mods);
++}
++
++void TelnetConsole::TypeChar(uint8_t c, int mods) {
++	if (c >= 'a' && c <= 'z') { Tap(kLetters[c - 'a'], mods); return; }
++	if (c >= 'A' && c <= 'Z') { Tap(kLetters[c - 'A'], mods | M_SHIFT); return; }
++	if (c >= '0' && c <= '9') { Tap(kDigits[c - '0'], mods); return; }
++	switch (c) {
++	case 13: case 10: Tap(KBD_enter, mods); return;
++	case 9:           Tap(KBD_tab, mods); return;
++	case 8: case 127: Tap(KBD_backspace, mods); return;
++	case 27:          Tap(KBD_esc, mods); return;
++	}
++	if (c >= 1 && c <= 26) { Tap(kLetters[c - 1], mods | M_CTRL); return; }
++	for (size_t i = 0; i < sizeof(kSymbols) / sizeof(kSymbols[0]); i++) {
++		if (kSymbols[i].c == (char)c) { Tap(kSymbols[i].k, mods | kSymbols[i].mods); return; }
++	}
++	/* anything else (non-ASCII UTF-8 from the terminal) is ignored */
++}
++
++void TelnetConsole::Tap(KBD_KEYS k, int mods) {
++	if (mods & M_CTRL)  Q(KBD_leftctrl, true);
++	if (mods & M_ALT)   Q(KBD_leftalt, true);
++	if (mods & M_SHIFT) Q(KBD_leftshift, true);
++	Q(k, true);
++	Q(k, false);
++	if (mods & M_SHIFT) Q(KBD_leftshift, false);
++	if (mods & M_ALT)   Q(KBD_leftalt, false);
++	if (mods & M_CTRL)  Q(KBD_leftctrl, false);
++}
++
++/* --------------------------------------------------------------- Screen -- */
++
++void TelnetConsole::SetAttr(uint8_t a) {
++	if (a == last_attr) return;
++	last_attr = a;
++	static const int map[8] = {0,4,2,6,1,5,3,7};   /* DOS -> ANSI colour order */
++	int fg = map[a & 7] + ((a & 8) ? 90 : 30);
++	int bg = map[(a >> 4) & 7];
++	char b[32];
++	if ((a & 0x80) && brightbg)  snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 100);
++	else if (a & 0x80)           snprintf(b, sizeof(b), "\x1b[0;5;%d;%dm", fg, bg + 40);
++	else                         snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 40);
++	out += b;
++}
++
++void TelnetConsole::Render() {
++	char b[64];
++	uint8_t mode = real_readb(0x40, 0x49);
++	bool text = (mode <= 3 || mode == 7);
++
++	if (!text) {
++		if (mode != sh_mode) {
++			sh_mode = mode;
++			snprintf(b, sizeof(b), "\x1b[0m\x1b[2J\x1b[H[graphics mode %02Xh - not shown]", mode);
++			out += b;
++			last_attr = -1;
++		}
++		return;
++	}
++
++	int cols = real_readw(0x40, 0x4A);
++	int rows = real_readb(0x40, 0x84) + 1;
++	if (cols < 40 || cols > 132) cols = 80;
++	if (rows < 25 || rows > 60)  rows = 25;
++
++	if (mode != sh_mode || cols != sh_cols || rows != sh_rows) {
++		sh_mode = mode; sh_cols = cols; sh_rows = rows;
++		shadow.assign((size_t)(cols * rows), 0);
++		snprintf(b, sizeof(b), "\x1b[8;%d;%dt", rows, cols);   /* xterm resize */
++		out += b;
++		force = true;
++	}
++	if (force) {
++		out += "\x1b[0m\x1b[2J";
++		last_attr = -1; cur_r = -1; cur_vis = -1;
++	}
++
++	PhysPt base = (mode == 7 ? 0xB0000 : 0xB8000) + real_readw(0x40, 0x4E);
++	int lr = -1, lc = -1;
++	bool drew = false;
++
++	for (int r = 0; r < rows; r++) {
++		for (int c = 0; c < cols; c++) {
++			int i = r * cols + c;
++			uint16_t cell = mem_readw(base + i * 2);
++			if (!force && shadow[i] == cell) continue;
++			if (r != lr || c != lc) {
++				snprintf(b, sizeof(b), "\x1b[%d;%dH", r + 1, c + 1);
++				out += b;
++			}
++			SetAttr((uint8_t)(cell >> 8));
++			AppendUTF8(out, CP437ToUnicode((uint8_t)(cell & 0xFF)));
++			shadow[i] = cell;
++			lr = r; lc = c + 1;
++			drew = true;
++		}
++	}
++	force = false;
++
++	uint8_t page = real_readb(0x40, 0x62);
++	int cc = real_readb(0x40, 0x50 + page * 2);
++	int cr = real_readb(0x40, 0x51 + page * 2);
++	int vis = (real_readb(0x40, 0x61) & 0x20) ? 0 : 1;
++
++	if (vis != cur_vis) {
++		out += vis ? "\x1b[?25h" : "\x1b[?25l";
++		cur_vis = vis;
++	}
++	if (drew || cr != cur_r || cc != cur_c) {
++		snprintf(b, sizeof(b), "\x1b[%d;%dH", cr + 1, cc + 1);
++		out += b;
++		cur_r = cr; cur_c = cc;
++	}
++}
++
++/* ----------------------------------------------------------------- Tick -- */
++
++void TelnetConsole::Tick() {
++	++ticks;
++	if ((ticks & 31) == 0) Accept();
++
++	/* feed queued key events slowly so the 8042 buffer never overflows */
++	if (!keyq.empty() && ++key_wait >= 3) {
++		key_wait = 0;
++		KEYBOARD_AddKey(keyq.front().first, keyq.front().second);
++		keyq.pop_front();
++	}
++	/* a lone ESC with nothing following within ~30ms is the Esc key */
++	if (!esc.empty() && ++esc_age > 30) {
++		if (esc.size() == 1) Tap(KBD_esc, 0);
++		esc.clear();
++	}
++
++	if (client_fd < 0) return;
++	ReadInput();
++	if (client_fd < 0) return;
++	if (ticks % 33 == 0) Render();   /* ~30 fps */
++	Flush();
++}
++
++/* ------------------------------------------------------ DOSBox plumbing -- */
++
++static TelnetConsole* g_console = 0;
++
++static void TELNETCON_TickHandler(void) {
++	if (g_console) g_console->Tick();
++}
++
++static void TELNETCON_Shutdown(Section* /*sec*/) {
++	if (g_console) {
++		TIMER_DelTickHandler(&TELNETCON_TickHandler);
++		delete g_console;
++		g_console = 0;
++	}
++}
++
++void TELNETCON_Init(Section* sec) {
++	Section_prop* s = static_cast<Section_prop*>(sec);
++	TELNETCON_Shutdown(sec);
++	if (s->Get_bool("enabled")) {
++		g_console = new TelnetConsole(s->Get_int("port"), s->Get_bool("brightbg"));
++		TIMER_AddTickHandler(&TELNETCON_TickHandler);
++	}
++	sec->AddDestroyFunction(&TELNETCON_Shutdown, true);
++}
