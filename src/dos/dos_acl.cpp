@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <sys/stat.h>
 #include <string>
 #include <vector>
 #include <map>
@@ -122,7 +123,20 @@ int ACL_Check(DOS_Drive* drive, const char* dosname, const char* hostpath) {
 		              (rp[rp.size() - 1] == '\\' || path[rp.size()] == '\\'));
 		if (match && rp.size() >= bestLen) { best = rules[i].access; bestLen = rp.size(); }
 	}
-	return best >= 0 ? best : def_access;
+	int acc = best >= 0 ? best : def_access;
+	/* a directory on the way to a granted path can be listed and entered
+	   (its other entries stay hidden by their own rules) */
+	if (acc == ACL_NONE && hostpath) {
+		struct stat st;
+		if (stat(hostpath, &st) == 0 && S_ISDIR(st.st_mode)) {
+			std::string pre = path;
+			if (pre[pre.size() - 1] != '\\') pre += '\\';
+			for (size_t i = 0; i < rules.size(); i++)
+				if (rules[i].access > ACL_NONE && rules[i].path.size() > pre.size() &&
+				    rules[i].path.compare(0, pre.size(), pre) == 0) return ACL_READ;
+		}
+	}
+	return acc;
 }
 
 bool ACL_Allow(DOS_Drive* drive, const char* dosname, const char* hostpath, int need, bool keepError) {

@@ -411,6 +411,14 @@ void StreamReplacer::Process(bool final, std::string& out) {
 				EmitItems(0, p, out);
 				Commit(p, end, rs->rules[ri], caps, out);
 				hold.erase(hold.begin(), hold.begin() + end);
+				/* spaces already held after the match are used up first */
+				while (eat > 0 && !hold.empty()) {
+					if (hold[0].ch != ' ') { eat = 0; break; }
+					std::string pre = hold[0].pre;
+					hold.erase(hold.begin());
+					if (!hold.empty()) hold[0].pre = pre + hold[0].pre; else pending = pre + pending;
+					eat--;
+				}
 				committed = true;
 				break;
 			}

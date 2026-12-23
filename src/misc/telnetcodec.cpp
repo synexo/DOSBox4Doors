@@ -59,8 +59,9 @@ void TelnetCodec::AssumeNegotiated(const std::string& tt, int c, int r) {
 	him[O_SGA] = him[O_BINARY] = true;
 	ttype = tt; cols = c; rows = r;
 	ttypeDone = true; nawsDone = c > 0;
-	if (!tt.empty()) him[O_TTYPE] = true;
-	if (c > 0) him[O_NAWS] = true;
+	/* we asked for these; a late answer must not be answered again */
+	if (!tt.empty()) him[O_TTYPE] = true; else askHim[O_TTYPE] = true;
+	if (c > 0) him[O_NAWS] = true; else askHim[O_NAWS] = true;
 	spoke = true;
 }
 

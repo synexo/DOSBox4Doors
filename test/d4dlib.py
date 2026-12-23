@@ -81,7 +81,7 @@ sysop=Test Sysop
         return p
 
     def read(self, rel, mode="r"):
-        with open(self.path(rel), mode) as f:
+        with open(self.path(rel), mode, **({} if "b" in mode else {"errors": "replace"})) as f:
             return f.read()
 
     def door(self, name, cfg, progs=(), dirname=None):

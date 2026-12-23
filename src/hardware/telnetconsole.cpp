@@ -137,6 +137,7 @@ public:
 	TelnetConsole(int port, const std::string& sockpath, bool brightbg);
 	~TelnetConsole();
 	void Tick();
+	void FinalFrame();
 
 private:
 	int listen_fd, unix_fd;
@@ -145,6 +146,7 @@ private:
 	TcClient* sysop;
 	TcClient* caller;
 	unsigned ticks;
+	bool final_;
 	std::deque<std::pair<KBD_KEYS,bool> > keyq;
 	unsigned key_wait;
 
@@ -165,7 +167,7 @@ private:
 
 TelnetConsole::TelnetConsole(int port, const std::string& sp, bool bbg)
 	: listen_fd(-1), unix_fd(-1), sockpath(sp), brightbg(bbg), sysop(0), caller(0),
-	  ticks(0), key_wait(0) {
+	  ticks(0), final_(false), key_wait(0) {
 	if (port > 0) {
 		listen_fd = socket(AF_INET, SOCK_STREAM, 0);
 		if (listen_fd < 0) { LOG_MSG("TELNETCON: socket() failed"); }
@@ -404,7 +406,7 @@ void TelnetConsole::RenderClient(TcClient* c, int mode, bool text, int cols, int
 		if (CALLERLINK_TakeRedraw()) c->force = true;
 	}
 	if (!text) {
-		if (c->link && CALLERLINK_Graphics() == "end" && ++c->gfx_frames >= 30)
+		if (c->link && !final_ && CALLERLINK_Graphics() == "end" && ++c->gfx_frames >= 30)
 			CALLERLINK_End("This program switched to a graphics mode, which can't be shown here.");
 		if (mode != c->sh_mode) {
 			c->sh_mode = mode;
@@ -538,6 +540,15 @@ void TelnetConsole::Tick() {
 	Flush(caller);
 }
 
+/* The node is exiting: the caller gets the last screen (a program that
+   prints and exits at once would otherwise show nothing). */
+void TelnetConsole::FinalFrame() {
+	if (!caller) return;
+	final_ = true;
+	Render();
+	Flush(caller);
+}
+
 /* ------------------------------------------------------ DOSBox plumbing -- */
 
 static TelnetConsole* g_console = 0;
@@ -549,6 +560,7 @@ static void TELNETCON_TickHandler(void) {
 static void TELNETCON_Shutdown(Section* /*sec*/) {
 	if (g_console) {
 		TIMER_DelTickHandler(&TELNETCON_TickHandler);
+		g_console->FinalFrame();
 		delete g_console;
 		g_console = 0;
 	}

@@ -558,7 +558,7 @@ bool PrepareSession(const ServerCfg& srv, SessionReq& req, Session& s, std::stri
 	si.kind = req.kind == SK_SETUP ? "setup" : req.kind == SK_TEST ? "test" : "caller";
 	if (req.kind == SK_CALLER || req.kind == SK_TEST) si.copied = d.copydrop;
 	WriteSessionInfo(JoinPath(s.dir, "session"), si);
-	Log("node %d: %s in %s (door node %d) via %s%s%s", s.node, req.user.c_str(), d.name.c_str(),
+	Log("node %d: %s in %s (door node %d) via %s%s%s", s.node, Cp437ToUtf8(req.user).c_str(), d.name.c_str(),
 	    s.doornode, req.listener.c_str(), req.peer.empty() ? "" : " from ", req.peer.c_str());
 	return true;
 }

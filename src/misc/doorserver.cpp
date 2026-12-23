@@ -373,7 +373,7 @@ static void RloginChild(ServerCfg& cfg, const RloginCfg& lc, int fd, const std::
 	Session s;
 	std::string msg;
 	if (!PrepareSession(cfg, req, s, msg)) {
-		Log("%s: rejected %s for %s: %s", lname.c_str(), req.user.c_str(), d->name.c_str(), msg.c_str());
+		Log("%s: rejected %s for %s: %s", lname.c_str(), Cp437ToUtf8(req.user).c_str(), d->name.c_str(), msg.c_str());
 		Reject(fd, msg);
 		_exit(0);
 	}
@@ -454,7 +454,6 @@ static void TelnetChild(ServerCfg& cfg, int fd, const std::string& peer) {
 	long end = NowMs() + 1500;
 	while (NowMs() < end && !(tl.codec.ttypeDone && tl.codec.nawsDone)) {
 		if (!tl.Read(100)) { close(fd); _exit(0); }
-		if (!tl.codec.spoke && NowMs() > end - 1000) break;   /* not a telnet client */
 	}
 	tl.pending.clear();
 	std::string profile = ChooseProfile("auto", cfg.telnet.terminal, tl.codec.ttype);
@@ -474,7 +473,7 @@ static void TelnetChild(ServerCfg& cfg, int fd, const std::string& peer) {
 		}
 		if (user.empty()) { Reject(fd, "Goodbye."); _exit(0); }
 	}
-	Log("telnet: %s logged in as %s", peer.c_str(), user.c_str());
+	Log("telnet: %s logged in as %s", peer.c_str(), Cp437ToUtf8(user).c_str());
 
 	for (;;) {
 		if (g_childTerm) break;
@@ -517,7 +516,7 @@ static void TelnetChild(ServerCfg& cfg, int fd, const std::string& peer) {
 			Session s;
 			std::string msg;
 			if (!PrepareSession(cfg, req, s, msg)) {
-				Log("telnet: %s can't enter %s: %s", user.c_str(), pick->name.c_str(), msg.c_str());
+				Log("telnet: %s can't enter %s: %s", Cp437ToUtf8(user).c_str(), pick->name.c_str(), msg.c_str());
 				tl.Send("\r\n" + msg + "\r\n");
 				_exit(3);
 			}
