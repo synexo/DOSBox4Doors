@@ -27,3 +27,17 @@ Makefile
 *.orig
 *.rej
 *~
+
+# --- DOSBox4Doors: local door test material never goes in the repository ---
+# Door archives and server roots used for local testing
+/doors/
+/config/
+/run/
+/log/
+/data/
+/local/
+/srv/
+/testroot*/
+/test/work/
+*.zip
+*.cap
