@@ -31,6 +31,7 @@
 #include "support.h"
 #include "cross.h"
 #include "dos_share.h"
+#include "dos_acl.h"
 #include "inout.h"
 
 class localFile : public DOS_File {
@@ -57,6 +58,7 @@ bool localDrive::FileCreate(DOS_File * * file,char * name,Bit16u /*attributes*/)
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	char* temp_name = dirCache.GetExpandName(newname); //Can only be used in till a new drive_cache action is preformed */
+	if (!ACL_Allow(this,name,temp_name,ACL_WRITE,true)) return false;	/* DOSBox4Doors ACL */
 	/* Test if file exists (so we need to truncate it). don't add to dirCache then */
 	bool existing_file = false;
 	
@@ -99,6 +101,7 @@ bool localDrive::FileOpen(DOS_File * * file,char * name,Bit32u flags) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	dirCache.ExpandName(newname);
+	if (!ACL_Allow(this,name,newname,(flags&0xf)==OPEN_READ ? ACL_READ : ACL_WRITE,true)) return false;
 
 	FILE * hand = fopen_wrap(newname,type);
 //	Bit32u err=errno;
@@ -151,6 +154,7 @@ bool localDrive::FileUnlink(char * name) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	char *fullname = dirCache.GetExpandName(newname);
+	if (!ACL_Allow(this,name,fullname,ACL_WRITE,true)) return false;
 	if (!SHARE_CheckDelete(fullname)) return false;
 	if (unlink(fullname)) {
 		//Unlink failed for some reason try finding it.
@@ -201,11 +205,16 @@ bool localDrive::FindFirst(char * _dir,DOS_DTA & dta,bool fcb_findfirst) {
 	if (tempDir[strlen(tempDir)-1]!=CROSS_FILESPLIT) strcat(tempDir,end);
 	
 	Bit16u id;
+	if (ACL_Active() && ACL_Check(this,_dir,dirCache.GetExpandName(tempDir))==ACL_NONE) {
+		DOS_SetError(DOSERR_PATH_NOT_FOUND);
+		return false;
+	}
 	if (!dirCache.FindFirst(tempDir,id)) {
 		DOS_SetError(DOSERR_PATH_NOT_FOUND);
 		return false;
 	}
 	strcpy(srchInfo[id].srch_dir,tempDir);
+	ACL_RememberSearch(this,id,_dir);
 	dta.SetDirID(id);
 	
 	Bit8u sAttr;
@@ -270,6 +279,7 @@ again:
 	if (stat(dirCache.GetExpandName(full_name),&stat_block)!=0) { 
 		goto again;//No symlinks and such
 	}	
+	if (ACL_HideEntry(this,id,dir_entcopy,dirCache.GetExpandName(full_name))) goto again;
 
 	if(stat_block.st_mode & S_IFDIR) find_attr=DOS_ATTR_DIRECTORY;
 	else find_attr=DOS_ATTR_ARCHIVE;
@@ -302,6 +312,7 @@ bool localDrive::GetFileAttr(char * name,Bit16u * attr) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	dirCache.ExpandName(newname);
+	if (!ACL_Allow(this,name,newname,ACL_READ,false)) { *attr=0; return false; }
 
 	struct stat status;
 	if (stat(newname,&status)==0) {
@@ -318,6 +329,7 @@ bool localDrive::MakeDir(char * dir) {
 	strcpy(newdir,basedir);
 	strcat(newdir,dir);
 	CROSS_FILENAME(newdir);
+	if (!ACL_Allow(this,dir,dirCache.GetExpandName(newdir),ACL_WRITE,false)) return false;
 #if defined (WIN32)						/* MS Visual C++ */
 	int temp=mkdir(dirCache.GetExpandName(newdir));
 #else
@@ -333,6 +345,7 @@ bool localDrive::RemoveDir(char * dir) {
 	strcpy(newdir,basedir);
 	strcat(newdir,dir);
 	CROSS_FILENAME(newdir);
+	if (!ACL_Allow(this,dir,dirCache.GetExpandName(newdir),ACL_WRITE,false)) return false;
 	int temp=rmdir(dirCache.GetExpandName(newdir));
 	if (temp==0) dirCache.DeleteEntry(newdir,true);
 	return (temp==0);
@@ -344,6 +357,7 @@ bool localDrive::TestDir(char * dir) {
 	strcat(newdir,dir);
 	CROSS_FILENAME(newdir);
 	dirCache.ExpandName(newdir);
+	if (!ACL_Allow(this,dir,newdir,ACL_READ,false)) return false;
 	// Skip directory test, if "\"
 	size_t len = strlen(newdir);
 	if (len && (newdir[len-1]!='\\')) {
@@ -362,12 +376,14 @@ bool localDrive::Rename(char * oldname,char * newname) {
 	strcat(newold,oldname);
 	CROSS_FILENAME(newold);
 	dirCache.ExpandName(newold);
+	if (!ACL_Allow(this,oldname,newold,ACL_WRITE,true)) return false;
 	if (!SHARE_CheckDelete(newold)) return false;
 	
 	char newnew[CROSS_LEN];
 	strcpy(newnew,basedir);
 	strcat(newnew,newname);
 	CROSS_FILENAME(newnew);
+	if (!ACL_Allow(this,newname,dirCache.GetExpandName(newnew),ACL_WRITE,true)) return false;
 	int temp=rename(newold,dirCache.GetExpandName(newnew));
 	if (temp==0) dirCache.CacheOut(newnew);
 	return (temp==0);
@@ -390,6 +406,7 @@ bool localDrive::FileExists(const char* name) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	dirCache.ExpandName(newname);
+	if (ACL_Active() && ACL_Check(this,name,newname)==ACL_NONE) return false;
 	FILE* Temp=fopen(newname,"rb"); //No reading done, so no wrapping for 0.74-3 (later code uses different calls)
 	if(Temp==NULL) return false;
 	fclose(Temp);
@@ -402,6 +419,7 @@ bool localDrive::FileStat(const char* name, FileStat_Block * const stat_block) {
 	strcat(newname,name);
 	CROSS_FILENAME(newname);
 	dirCache.ExpandName(newname);
+	if (ACL_Active() && ACL_Check(this,name,newname)==ACL_NONE) return false;
 	struct stat temp_stat;
 	if(stat(newname,&temp_stat)!=0) return false;
 	/* Convert the stat to a FileStat */

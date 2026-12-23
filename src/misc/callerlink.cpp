@@ -32,6 +32,7 @@
 #include "telnetcodec.h"
 #include "textreplace.h"
 #include "doorserver.h"
+#include "dos_acl.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -406,6 +407,7 @@ void CALLERLINK_Init(Section* sec) {
 	Section_prop* s = static_cast<Section_prop*>(sec);
 	sec->AddDestroyFunction(&CALLERLINK_Shutdown, false);
 	if (!s->Get_bool("enabled")) return;
+	ACL_Load(s->Get_string("acl"));
 	/* the node log is a file: keep it current (last screen, crashes) */
 	setvbuf(stdout, 0, _IOLBF, 0);
 	int fd = -1;

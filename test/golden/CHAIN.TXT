@@ -1,0 +1,30 @@
+2
+JANE DOE
+JANE DOE
+
+21
+M
+0
+{DATE}
+80
+24
+50
+0
+0
+1
+1
+3600
+C:\BBS\
+C:\BBS\
+NODE.LOG
+38400
+1
+Test BBS
+Test Sysop
+16994
+0
+0
+0
+0
+0
+8N1

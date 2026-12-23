@@ -1124,6 +1124,27 @@ static int CmdReplace(ServerCfg& cfg, const Args& a) {
 		if (!rs.Add(cfg.rules[i].text, Format("%s:%d", cfg.rules[i].file.c_str(), cfg.rules[i].line), err)) bad++;
 	if (rs.Empty()) { printf("No replacement rules for %s.\n", d->name.c_str()); return 0; }
 	std::string out = ReplaceStream(rs, data);
+	if (a.Has("-split")) {
+		/* the result must not depend on how the data is split into writes */
+		int bad = 0;
+		for (size_t cut = 0; cut <= data.size(); cut++) {
+			StreamReplacer sr(&rs);
+			std::string o;
+			sr.Feed((const uint8_t*)data.data(), cut, o);
+			sr.Feed((const uint8_t*)data.data() + cut, data.size() - cut, o);
+			sr.Release(o);
+			if (o != out) bad++;
+		}
+		StreamReplacer sr(&rs);
+		std::string o;
+		for (size_t i = 0; i < data.size(); i++) sr.Feed((const uint8_t*)data.data() + i, 1, o);
+		sr.Release(o);
+		if (o != out) bad++;
+		printf("split check: %d of %lu splits differ\n", bad, (unsigned long)data.size() + 2);
+		for (size_t i = 0; i < rs.rules.size(); i++) rs.rules[i].matches = 0;
+		out = ReplaceStream(rs, data);
+		if (bad) return 1;
+	}
 	printf("%s", rs.Report(false).c_str());
 	printf("%lu bytes in, %lu bytes out\n", (unsigned long)data.size(), (unsigned long)out.size());
 	if (!a.Get("-o").empty()) {

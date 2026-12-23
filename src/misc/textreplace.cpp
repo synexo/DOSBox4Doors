@@ -232,11 +232,16 @@ static int Rec(const RRule& r, size_t i, const uint8_t* vis, size_t n, size_t j,
 	if (i == r.pat.size()) { end = j; return 1; }
 	const RPatItem& it = r.pat[i];
 	if (it.kind == 2) {
-		if (i + 1 == r.pat.size()) {             /* trailing *: to the end of the line */
-			if (!final) return 2;
-			if (n - start > kMaxSpan) return 0;
-			caps.push_back(std::make_pair(j, n));
-			end = n;
+		if (i + 1 == r.pat.size()) {
+			/* trailing *: to the end of the text on this line, which is the
+			   line end or the first gap of two or more spaces (the next
+			   column or a box border stays untouched) */
+			size_t k = j;
+			while (k < n && !(vis[k] == ' ' && k + 1 < n && vis[k + 1] == ' ')) k++;
+			if (k >= n && !final) return 2;
+			if (k - start > kMaxSpan) return 0;
+			caps.push_back(std::make_pair(j, k));
+			end = k;
 			return 1;
 		}
 		for (size_t k = j;; k++) {

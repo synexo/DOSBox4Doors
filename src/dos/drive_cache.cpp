@@ -575,7 +575,7 @@ DOS_Drive_Cache::CFileInfo* DOS_Drive_Cache::FindDirInfo(const char* path, char*
 
 	if (save_dir && (strcmp(path,save_path)==0)) {
 		strcpy(expandedPath,save_expanded);
-		return save_dir;
+		if (!SyncDir(save_dir,save_expanded)) return save_dir;
 	};
 
 //	LOG_DEBUG("DIR: Find %s",path);
@@ -585,6 +585,7 @@ DOS_Drive_Cache::CFileInfo* DOS_Drive_Cache::FindDirInfo(const char* path, char*
 	strcpy(expandedPath,basePath);
 
 	// hehe, baseDir should be cached in... 
+	SyncDir(curDir,basePath);
 	if (!IsCachedIn(curDir)) {
 		strcpy(work,basePath);
 		if (OpenDir(curDir,work,id)) {
@@ -616,6 +617,7 @@ DOS_Drive_Cache::CFileInfo* DOS_Drive_Cache::FindDirInfo(const char* path, char*
 		if ((nextDir>=0) && curDir->fileList[nextDir]->isDir) {
 			curDir = curDir->fileList[nextDir];
 			strcpy (curDir->orgname,dir);
+			SyncDir(curDir,expandedPath);
 			if (!IsCachedIn(curDir)) {
 				if (OpenDir(curDir,expandedPath,id)) {
 					char buffer[CROSS_LEN];

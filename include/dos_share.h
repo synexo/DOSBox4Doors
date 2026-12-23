@@ -42,5 +42,7 @@ bool SHARE_LockRegion(Bit16u entry, Bit32u offset, Bit32u length, Bit8u al);
  * DOS error again (the generic failure path would overwrite it) and
  * return true. */
 bool SHARE_TakeError(void);
+/* Record a DOS error for SHARE_TakeError (used by the directory ACL). */
+void SHARE_SetError(Bit16u code);
 
 #endif

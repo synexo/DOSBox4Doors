@@ -145,6 +145,11 @@ void BackOff(int attempt) {
 
 bool SHARE_Enabled(void) { return enabled; }
 
+void SHARE_SetError(Bit16u code) {
+	pending_error = code;
+	DOS_SetError(code);
+}
+
 bool SHARE_TakeError(void) {
 	if (!pending_error) return false;
 	DOS_SetError(pending_error);
