@@ -1,0 +1,45 @@
+# --- autotools-generated (regenerate with ./autogen.sh) ---
+/configure
+/aclocal.m4
+/config.h.in
+/config.h.in~
+/compile
+/config.guess
+/config.sub
+/depcomp
+/install-sh
+/missing
+/autom4te.cache/
+Makefile.in
+
+# --- configure / build output ---
+Makefile
+/config.h
+/config.log
+/config.status
+/stamp-h1
+.deps/
+*.o
+*.a
+/src/dosbox
+
+# --- misc ---
+*.orig
+*.rej
+*~
+
+# --- DOSBox4Doors: local door test material never goes in the repository ---
+# Door archives and server roots used for local testing
+/doors/
+/config/
+/run/
+/log/
+/data/
+/local/
+/srv/
+/testroot*/
+/test/work/
+*.zip
+*.cap
+__pycache__/
+/src/dosbox4doors

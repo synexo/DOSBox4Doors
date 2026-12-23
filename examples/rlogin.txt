@@ -1,0 +1,77 @@
+# rlogin field layouts for config/server.cfg
+#
+# An rlogin connection starts with three fields:
+#
+#     client-user   server-user   terminal/speed
+#
+# There is no standard for what a BBS puts in them: packages, versions and
+# even menu settings of one package differ. DOSBox4Doors doesn't guess. Run
+#
+#     dosbox4doors sniff
+#
+# start a door from your BBS once, and copy what it shows into templates:
+#
+#     %user%     the caller's name
+#     %door%     the door's name (alias %game%), matched against
+#                config/doors/NAME.cfg and alias= lines
+#     %node%     the BBS's node number (optional)
+#     %ignore%   a part to skip
+#
+# Anything else in a template is a literal separator. An empty template
+# ignores the field. A "/speed" suffix on the terminal field is removed
+# before matching. The client-user field is never logged unless its template
+# contains %user%, because some packages send a password there.
+#
+# These are the shapes seen so far. They are examples, not defaults; check
+# your own BBS with sniff.
+
+# ---- 1. User, then door ---------------------------------------------------
+# sniff:  client-user "Jane Doe"   server-user "MYDOOR"   terminal "ansi/38400"
+[rlogin]
+clientuser=%user%
+serveruser=%door%
+terminal=
+
+# ---- 2. Door in the terminal field ----------------------------------------
+# sniff:  client-user "(a password)"  server-user "Jane Doe"  terminal "xtrn=mydoor"
+#[rlogin]
+#clientuser=
+#serveruser=%user%
+#terminal=xtrn=%door%
+
+# ---- 3. Everything in one field --------------------------------------------
+# sniff:  client-user ""   server-user "Jane Doe 3 MYDOOR"   terminal "ansi"
+# (A user name with spaces works.)
+#[rlogin]
+#clientuser=
+#serveruser=%user% %node% %door%
+#nodemode=given
+
+# ---- 4. A format templates can't express: a regular expression ----------
+# sniff:  server-user "Jane Doe;3;mydoor"
+# Groups are numbered; _groups names them in order (user, door, node, ignore).
+#[rlogin]
+#serveruser_regex=^([^;]+);([0-9]+);(\w+)$
+#serveruser_groups=user,node,door
+
+# ---- 5. A BBS that can only send the user name ------------------------------
+# One listener per door, each with a fixed door=.
+#[rlogin.mydoor]
+#port=5131
+#clientuser=%user%
+#door=MYDOOR
+
+# ---- Several BBSs or layouts at once --------------------------------------
+# Each [rlogin.NAME] opens its own port; keys it doesn't set come from
+# [rlogin]. For a BBS on another host, set address= and allow= together.
+#[rlogin.other]
+#port=5132
+#address=0.0.0.0
+#allow=192.0.2.10
+#clientuser=
+#serveruser=%user%
+#terminal=xtrn=%door%
+#
+# Layouts from real BBS packages are welcome as contributions: add the
+# package name and version, and what sniff showed (without real user names
+# or passwords).

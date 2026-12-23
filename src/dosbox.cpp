@@ -85,6 +85,10 @@ void PCSPEAKER_Init(Section*);
 void TANDYSOUND_Init(Section*);
 void DISNEY_Init(Section*);
 void SERIAL_Init(Section*); 
+void TELNETCON_Init(Section*);
+void FOSSIL_Init(Section*);
+void SHARE_Init(Section*);
+void CALLERLINK_Init(Section*);
 
 
 #if C_IPX
@@ -682,9 +686,52 @@ void DOSBOX_Init(void) {
 	Pbool = secprop->Add_bool("buttonwrap",Property::Changeable::WhenIdle,false);
 	Pbool->Set_help("enable button wrapping at the number of emulated buttons.");
 
+	/* DOSBox4Doors: the node's caller link; set up before [serial] (doorlink)
+	   and [telnetconsole] (console I/O mode) use it */
+	secprop=control->AddSection_prop("doornode",&CALLERLINK_Init,false);
+	Pbool = secprop->Add_bool("enabled",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("DOSBox4Doors node: the caller's socket (-socket N) is the caller link.\n"
+		"Written by the door server in each node's overlay; see README.md.");
+	Pstring = secprop->Add_string("io",Property::Changeable::OnlyAtStart,"fossil");
+	Pstring->Set_help("fossil (serial1=doorlink) or console (the telnet console is the caller's terminal).");
+	Pstring = secprop->Add_string("protocol",Property::Changeable::OnlyAtStart,"raw");
+	Pstring->Set_help("raw (rlogin, local) or telnet.");
+	Pstring = secprop->Add_string("terminal",Property::Changeable::OnlyAtStart,"auto");
+	Pstring->Set_help("auto, ansi (CP437, plain ANSI) or utf8 (xterm).");
+	Pstring = secprop->Add_string("termhint",Property::Changeable::OnlyAtStart,"");
+	Pstring->Set_help("Terminal type from the handshake, used by terminal=auto.");
+	Pbool = secprop->Add_bool("negotiated",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Telnet options were already negotiated by the server.");
+	Pint = secprop->Add_int("cols",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Caller's terminal width, 0 if unknown.");
+	Pint = secprop->Add_int("rows",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Caller's terminal height, 0 if unknown.");
+	Pint = secprop->Add_int("hangupgrace",Property::Changeable::OnlyAtStart,30);
+	Pint->Set_help("Seconds a fossil door gets after a hangup before the node exits.");
+	Pint = secprop->Add_int("idletimeout",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Minutes without input before the session ends (0 = off).");
+	Pint = secprop->Add_int("timelimit",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Minutes per session (0 = off).");
+	Pstring = secprop->Add_string("graphics",Property::Changeable::OnlyAtStart,"placeholder");
+	Pstring->Set_help("Console mode in a graphics mode: placeholder or end.");
+	Pstring = secprop->Add_string("replace",Property::Changeable::OnlyAtStart,"");
+	Pstring->Set_help("Text replacement rule file for this session.");
+	Pstring = secprop->Add_string("capture",Property::Changeable::OnlyAtStart,"");
+	Pstring->Set_help("Write the raw output sent to the caller to this file.");
+	Pstring = secprop->Add_string("acl",Property::Changeable::OnlyAtStart,"");
+	Pstring->Set_help("Directory access rules for this session.");
+	Pint = secprop->Add_int("node",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Server node number (for logs).");
+	Pint = secprop->Add_int("doornode",Property::Changeable::OnlyAtStart,0);
+	Pint->Set_help("Door node number (for logs).");
+	Pstring = secprop->Add_string("door",Property::Changeable::OnlyAtStart,"");
+	Pstring->Set_help("Door name (for logs).");
+	Pbool = secprop->Add_bool("keep",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Stay at the DOS prompt after the door ends (sysop test).");
+
 	secprop=control->AddSection_prop("serial",&SERIAL_Init,true);
 	const char* serials[] = { "dummy", "disabled", "modem", "nullmodem",
-	                          "directserial",0 };
+	                          "directserial", "doorlink", 0 };
    
 	Pmulti_remain = secprop->Add_multiremain("serial1",Property::Changeable::WhenIdle," ");
 	Pstring = Pmulti_remain->GetSection()->Add_string("type",Property::Changeable::WhenIdle,"dummy");
@@ -693,7 +740,7 @@ void DOSBOX_Init(void) {
 	Pstring = Pmulti_remain->GetSection()->Add_string("parameters",Property::Changeable::WhenIdle,"");
 	Pmulti_remain->Set_help(
 		"set type of device connected to com port.\n"
-		"Can be disabled, dummy, modem, nullmodem, directserial.\n"
+		"Can be disabled, dummy, modem, nullmodem, directserial, doorlink.\n"
 		"Additional parameters must be in the same line in the form of\n"
 		"parameter:value. Parameter for all types is irq (optional).\n"
 		"for directserial: realport (required), rxdelay (optional).\n"
@@ -725,6 +772,40 @@ void DOSBOX_Init(void) {
 	Pmulti_remain->Set_help("see serial1");
 
 
+	secprop=control->AddSection_prop("telnetconsole",&TELNETCON_Init,true);
+	Pbool = secprop->Add_bool("enabled",Property::Changeable::WhenIdle,false);
+	Pbool->Set_help("Serve the text-mode screen over telnet on 127.0.0.1.");
+	Pint = secprop->Add_int("port",Property::Changeable::WhenIdle,2323);
+	Pint->Set_help("TCP port for the telnet console (0 = none).");
+	Pstring = secprop->Add_string("socket",Property::Changeable::WhenIdle,"");
+	Pstring->Set_help("Also listen on this Unix socket (mode 0600) instead of, or besides, the port.");
+	Pbool = secprop->Add_bool("brightbg",Property::Changeable::WhenIdle,false);
+	Pbool->Set_help("Treat attribute bit 7 as bright background instead of blink.");
+
+	secprop=control->AddSection_prop("fossil",&FOSSIL_Init,false);
+	Pbool = secprop->Add_bool("enabled",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Install the built-in FOSSIL driver (INT 14h) for BBS doors.\n"
+		"Replaces BNU/X00. Data goes through the [serial] COM port.");
+	Pstring = secprop->Add_string("ports",Property::Changeable::OnlyAtStart,"all");
+	Pstring->Set_help("COM ports served by the FOSSIL: all, or a list such as 1 or 1,2.\n"
+		"Other ports keep the plain BIOS INT 14h behaviour.");
+	Pint = secprop->Add_int("rxbuffer",Property::Changeable::OnlyAtStart,4096);
+	Pint->SetMinMax(256,32768);
+	Pint->Set_help("Receive buffer size in bytes (256-32768).");
+	Pint = secprop->Add_int("txbuffer",Property::Changeable::OnlyAtStart,4096);
+	Pint->SetMinMax(256,32768);
+	Pint->Set_help("Transmit buffer size in bytes (256-32768).");
+	Pint = secprop->Add_int("speedup",Property::Changeable::OnlyAtStart,8);
+	Pint->SetMinMax(1,64);
+	Pint->Set_help("While a port is in FOSSIL use, the emulated UART runs this many\n"
+		"times faster than 115200 bps (1 = real UART timing).");
+	Pbool = secprop->Add_bool("lockbaud",Property::Changeable::OnlyAtStart,true);
+	Pbool->Set_help("Keep the UART at its fastest rate and ignore baud changes\n"
+		"(function 00h still sets data bits, parity and stop bits).");
+	Pbool = secprop->Add_bool("watchdog",Property::Changeable::OnlyAtStart,true);
+	Pbool->Set_help("Honour function 14h: exit DOSBox when carrier drops while a door\n"
+		"has the watchdog enabled.");
+
 	/* All the DOS Related stuff, which will eventually start up in the shell */
 	secprop=control->AddSection_prop("dos",&DOS_Init,false);//done
 	secprop->AddInitFunction(&XMS_Init,true);//done
@@ -743,6 +824,11 @@ void DOSBOX_Init(void) {
 	Pstring->Set_help("Language code of the keyboard layout (or none).");
 
 	// Mscdex
+	secprop->AddInitFunction(&SHARE_Init);
+	Pbool = secprop->Add_bool("share",Property::Changeable::OnlyAtStart,false);
+	Pbool->Set_help("Built-in SHARE: report SHARE as loaded, enforce sharing modes and\n"
+		"INT 21h 5Ch record locks with host locks, so several DOSBox processes\n"
+		"(BBS nodes) can safely share files. Replaces SHARE.EXE/FAKESHAR.COM.");
 	secprop->AddInitFunction(&MSCDEX_Init);
 	secprop->AddInitFunction(&DRIVES_Init);
 	secprop->AddInitFunction(&CDROM_Image_Init);

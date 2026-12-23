@@ -1,0 +1,37 @@
+#!/bin/sh
+# dos - attach to the DOSBox telnet console.  Ctrl-] detaches (DOSBox keeps running).
+#
+# Environment:
+#   DOS_PORT      port to connect to            (default 2323)
+#   DOSBOX_CONF   if set and nothing is listening, start DOSBox headless
+#                 with this config first
+#   DOSBOX_BIN    dosbox binary to start        (default: dosbox)
+#   DOSBOX_LOG    log file for a started DOSBox (default: /tmp/dosbox-telnetconsole.log)
+
+PORT="${DOS_PORT:-2323}"
+BIN="${DOSBOX_BIN:-dosbox}"
+LOG="${DOSBOX_LOG:-/tmp/dosbox-telnetconsole.log}"
+
+command -v socat >/dev/null 2>&1 || { echo "dos: socat is required (apt install socat)" >&2; exit 1; }
+command -v ss    >/dev/null 2>&1 || { echo "dos: ss is required (apt install iproute2)" >&2; exit 1; }
+
+# Check for a listener without connecting (a connection would replace an existing session).
+listening() { ss -Hltn "sport = :$PORT" 2>/dev/null | grep -q .; }
+
+if ! listening; then
+	if [ -n "$DOSBOX_CONF" ]; then
+		SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy \
+			nohup "$BIN" -conf "$DOSBOX_CONF" >"$LOG" 2>&1 &
+		i=0
+		while ! listening; do
+			i=$((i + 1))
+			[ $i -gt 50 ] && { echo "dos: DOSBox did not start listening on port $PORT (see $LOG)" >&2; exit 1; }
+			sleep 0.1
+		done
+	else
+		echo "dos: nothing listening on 127.0.0.1:$PORT (set DOSBOX_CONF to auto-start)" >&2
+		exit 1
+	fi
+fi
+
+exec socat -,raw,echo=0,escape=0x1d "TCP:127.0.0.1:$PORT"

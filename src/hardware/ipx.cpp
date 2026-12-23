@@ -19,6 +19,7 @@
 /* $Id: ipx.cpp,v 1.17 2009-05-27 09:15:41 qbix79 Exp $ */
 
 #include "dosbox.h"
+#include "control.h"
 
 #if C_IPX
 
@@ -911,6 +912,12 @@ public:
 
 	void Run(void)
 	{
+		/* DOSBox4Doors: a caller at a locked-down DOS prompt must not open
+		   or reach UDP ports on the host */
+		if (control->SecureMode()) {
+			WriteOut("IPXNET is not available in secure mode.\n");
+			return;
+		}
 		WriteOut("IPX Tunneling utility for DosBox\n\n");
 		if(!cmd->GetCount()) {
 			WriteOut("The syntax of this command is:\n\n");

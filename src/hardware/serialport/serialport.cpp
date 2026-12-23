@@ -34,6 +34,7 @@
 #include "serialdummy.h"
 #include "softmodem.h"
 #include "nullmodem.h"
+#include "doorlink.h"
 
 #include "cpu.h"
 
@@ -225,6 +226,7 @@ void CSerial::changeLineProperties() {
 	bytetime=bitlen*(float)(1+5+1);		// startbit + minimum length + stopbit
 	bytetime+= bitlen*(float)(LCR&0x3); // databits
 	if(LCR&0x4) bytetime+=bitlen;		// stopbit
+	if(speedup>1) bytetime/=(float)speedup;	// FOSSIL speedup
 
 #if SERIAL_DEBUG
 	const char* const dbgtext[]={"none","odd","none","even","none","mark","none","space"};
@@ -1070,6 +1072,7 @@ void CSerial::Init_Registers () {
 
 CSerial::CSerial(Bitu id, CommandLine* cmd) {
 	idnumber=id;
+	speedup=1;
 	Bit16u base = serial_baseaddr[id];
 
 	irq = serial_defaultirq[id];
@@ -1230,6 +1233,9 @@ public:
 			// detect the type
 			if (type=="dummy") {
 				serialports[i] = new CSerialDummy (i, &cmd);
+			}
+			else if (type=="doorlink") {	/* DOSBox4Doors caller link */
+				serialports[i] = new CDoorLink (i, &cmd);
 			}
 #ifdef DIRECTSERIAL_AVAILIBLE
 			else if (type=="directserial") {

@@ -190,6 +190,10 @@ private:
 	void		CopyEntry		(CFileInfo* dir, CFileInfo* from);
 	Bit16u		GetFreeID		(CFileInfo* dir);
 	void		Clear			(void);
+	/* DOSBox4Doors: drop a directory's cached listing when another process
+	   changed it (drive_cache_sync.cpp). Returns true if dropped. */
+	bool		SyncDir			(CFileInfo* dir, const char* hostpath);
+	void		ForgetSearches		(CFileInfo* dir);
 
 	CFileInfo*	dirBase;
 	char		dirPath				[CROSS_LEN];

@@ -150,6 +150,7 @@ public:
 	IO_WriteHandleObject WriteHandler[8];
 
 	float bytetime; // how long a byte takes to transmit/receive in milliseconds
+	Bitu speedup; // FOSSIL: divide bytetime by this (1 = real UART timing)
 	void changeLineProperties();
 	Bitu idnumber;
 
