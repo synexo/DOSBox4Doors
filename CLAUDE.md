@@ -25,6 +25,8 @@ this was built from is the user's `MULTIUSERDOSBOX.md` (not in the repo).
 ## Where our changes are
 
 - `git diff upstream-0.74-3` shows **everything** we changed. Start here.
+  A fresh clone may lack the tag: `git tag upstream-0.74-3 $(git log
+  --format=%H --grep='^Import upstream DOSBox 0.74-3' | tail -1)`.
 - Door server (no DOSBox APIs): `src/misc/doorserver.cpp` (entry hook,
   commands, listeners, rlogin/telnet children, IPX relay), `doorconf.cpp`
   (configs, `check`, field mapping, ACL layers, user numbers), `doornode.cpp`

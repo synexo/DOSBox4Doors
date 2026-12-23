@@ -1333,6 +1333,12 @@ CLAUDE.md                       context for AI-assisted development sessions
 ```
 
 Tag `upstream-0.74-3` marks the unmodified upstream import.
+A fresh clone may not have the tag; create it from the import commit:
+
+```sh
+git tag upstream-0.74-3 $(git log --format=%H --grep='^Import upstream DOSBox 0.74-3' | tail -1)
+```
+
 `git diff upstream-0.74-3` shows every change this project makes.
 
 To regenerate the standalone patch after changes:
