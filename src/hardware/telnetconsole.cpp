@@ -18,6 +18,11 @@
  *  Input:  telnet bytes / ANSI escape sequences -> real scancodes via
  *          KEYBOARD_AddKey, so programs reading port 60h/INT 9 work too.
  *
+ *  Clients: one sysop viewer at a time on the loopback port or a Unix
+ *  socket (newest connection wins), plus, in console I/O mode, the caller
+ *  through the caller link. Each client has its own shadow buffer and
+ *  terminal profile: "utf8" (xterm, SSH) or "ansi" (CP437, BBS callers).
+ *
  *  See README.md ("How it works" / "Porting") for architecture notes.
  */
 #include "dosbox.h"
@@ -25,6 +30,9 @@
 #include "mem.h"
 #include "timer.h"
 #include "keyboard.h"
+#include "callerlink.h"
+#include "telnetcodec.h"
+#include "doorserver.h"
 
 #include <stdint.h>
 #include <string.h>
@@ -41,54 +49,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <arpa/inet.h>
-
-/* ---------------------------------------------------------------- CP437 -- */
-
-static const uint16_t cp437_lo[32] = {
-	0x0020,0x263A,0x263B,0x2665,0x2666,0x2663,0x2660,0x2022,
-	0x25D8,0x25CB,0x25D9,0x2642,0x2640,0x266A,0x266B,0x263C,
-	0x25BA,0x25C4,0x2195,0x203C,0x00B6,0x00A7,0x25AC,0x21A8,
-	0x2191,0x2193,0x2192,0x2190,0x221F,0x2194,0x25B2,0x25BC
-};
-
-static const uint16_t cp437_hi[128] = {
-	0x00C7,0x00FC,0x00E9,0x00E2,0x00E4,0x00E0,0x00E5,0x00E7,
-	0x00EA,0x00EB,0x00E8,0x00EF,0x00EE,0x00EC,0x00C4,0x00C5,
-	0x00C9,0x00E6,0x00C6,0x00F4,0x00F6,0x00F2,0x00FB,0x00F9,
-	0x00FF,0x00D6,0x00DC,0x00A2,0x00A3,0x00A5,0x20A7,0x0192,
-	0x00E1,0x00ED,0x00F3,0x00FA,0x00F1,0x00D1,0x00AA,0x00BA,
-	0x00BF,0x2310,0x00AC,0x00BD,0x00BC,0x00A1,0x00AB,0x00BB,
-	0x2591,0x2592,0x2593,0x2502,0x2524,0x2561,0x2562,0x2556,
-	0x2555,0x2563,0x2551,0x2557,0x255D,0x255C,0x255B,0x2510,
-	0x2514,0x2534,0x252C,0x251C,0x2500,0x253C,0x255E,0x255F,
-	0x255A,0x2554,0x2569,0x2566,0x2560,0x2550,0x256C,0x2567,
-	0x2568,0x2564,0x2565,0x2559,0x2558,0x2552,0x2553,0x256B,
-	0x256A,0x2518,0x250C,0x2588,0x2584,0x258C,0x2590,0x2580,
-	0x03B1,0x00DF,0x0393,0x03C0,0x03A3,0x03C3,0x00B5,0x03C4,
-	0x03A6,0x0398,0x03A9,0x03B4,0x221E,0x03C6,0x03B5,0x2229,
-	0x2261,0x00B1,0x2265,0x2264,0x2320,0x2321,0x00F7,0x2248,
-	0x00B0,0x2219,0x00B7,0x221A,0x207F,0x00B2,0x25A0,0x00A0
-};
-
-static uint16_t CP437ToUnicode(uint8_t c) {
-	if (c < 0x20) return cp437_lo[c];
-	if (c < 0x7F) return c;
-	if (c == 0x7F) return 0x2302;
-	return cp437_hi[c - 0x80];
-}
-
-static void AppendUTF8(std::string& s, uint16_t u) {
-	if (u < 0x80) {
-		s += (char)u;
-	} else if (u < 0x800) {
-		s += (char)(0xC0 | (u >> 6));
-		s += (char)(0x80 | (u & 0x3F));
-	} else {
-		s += (char)(0xE0 | (u >> 12));
-		s += (char)(0x80 | ((u >> 6) & 0x3F));
-		s += (char)(0x80 | (u & 0x3F));
-	}
-}
+#include <sys/un.h>
+#include <sys/stat.h>
 
 /* ------------------------------------------------------------- Keyboard -- */
 
@@ -122,173 +84,220 @@ static const SymKey kSymbols[] = {
 	{')',KBD_0,M_SHIFT}
 };
 
+
+/* ------------------------------------------------------------- Profiles -- */
+
+/* "ansi" profile: CP437 glyphs that would act as controls on a BBS caller's
+   terminal are replaced by a similar character. */
+static uint8_t AnsiGlyph(uint8_t c) {
+	switch (c) {
+	case 0x00: return ' ';
+	case 0x05: return '*';
+	case 0x07: return 0xF9;   /* bullet -> small dot */
+	case 0x08: return 0xDB;
+	case 0x09: return 'o';
+	case 0x0A: return 0xDB;
+	case 0x0B: return 'o';
+	case 0x0C: return '+';
+	case 0x0D: return 'd';
+	case 0x0E: return 'd';
+	case 0x0F: return '*';
+	case 0x18: return '^';
+	case 0x1A: return '>';
+	case 0x1B: return '<';
+	case 0x7F: return '^';
+	}
+	return c;
+}
+
 /* -------------------------------------------------------------- Console -- */
 
-class TelnetConsole {
-public:
-	TelnetConsole(int port, bool brightbg);
-	~TelnetConsole();
-	void Tick();
-
-private:
-	enum TState { TS_DATA, TS_IAC, TS_OPT, TS_SB, TS_SB_IAC };
-
-	int listen_fd, client_fd;
-	bool brightbg;
+struct TcClient {
+	int fd;                 /* sysop socket, or -1 for the caller link */
+	bool link;
+	bool utf8;
+	d4d::TelnetCodec codec;
 	std::string out;
-
 	std::vector<uint16_t> shadow;
 	int sh_mode, sh_cols, sh_rows;
 	int last_attr, cur_r, cur_c, cur_vis;
 	bool force;
-	unsigned ticks;
-
-	TState ts;
-	bool after_cr;
 	std::string esc;
 	unsigned esc_age;
+	unsigned gfx_frames;
+	bool size_checked;
+	unsigned hold;          /* frames to wait before drawing (size warning) */
+	TcClient(int f, bool l) : fd(f), link(l), utf8(true), sh_mode(-1), sh_cols(0), sh_rows(0),
+		last_attr(-1), cur_r(-1), cur_c(-1), cur_vis(-1), force(true), esc_age(0),
+		gfx_frames(0), size_checked(false), hold(0) {}
+};
+
+class TelnetConsole {
+public:
+	TelnetConsole(int port, const std::string& sockpath, bool brightbg);
+	~TelnetConsole();
+	void Tick();
+
+private:
+	int listen_fd, unix_fd;
+	std::string sockpath;
+	bool brightbg;
+	TcClient* sysop;
+	TcClient* caller;
+	unsigned ticks;
 	std::deque<std::pair<KBD_KEYS,bool> > keyq;
 	unsigned key_wait;
 
-	void Accept();
-	void Disconnect();
-	void Flush();
-	void ReadInput();
-	void TelnetByte(uint8_t b);
-	void InputByte(uint8_t b);
-	void HandleSeq();
+	void Accept(int lfd);
+	void Drop(TcClient*& c);
+	void Flush(TcClient* c);
+	void ReadSysop();
+	void InputByte(TcClient* c, uint8_t b);
+	void HandleSeq(TcClient* c);
 	void TypeChar(uint8_t c, int mods);
 	void Q(KBD_KEYS k, bool down) { keyq.push_back(std::make_pair(k, down)); }
 	void Tap(KBD_KEYS k, int mods);
 	void Render();
-	void SetAttr(uint8_t a);
+	void RenderClient(TcClient* c, int mode, bool text, int cols, int rows,
+	                  const std::vector<uint16_t>& cells, int cr, int cc, int vis);
+	void SetAttr(TcClient* c, uint8_t a);
 };
 
-TelnetConsole::TelnetConsole(int port, bool bbg)
-	: listen_fd(-1), client_fd(-1), brightbg(bbg),
-	  sh_mode(-1), sh_cols(0), sh_rows(0),
-	  last_attr(-1), cur_r(-1), cur_c(-1), cur_vis(-1),
-	  force(true), ticks(0), ts(TS_DATA), after_cr(false),
-	  esc_age(0), key_wait(0) {
-	listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (listen_fd < 0) { LOG_MSG("TELNETCON: socket() failed"); return; }
-	int one = 1;
-	setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-	struct sockaddr_in a;
-	memset(&a, 0, sizeof(a));
-	a.sin_family = AF_INET;
-	a.sin_port = htons((uint16_t)port);
-	a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* localhost only */
-
-	if (bind(listen_fd, (struct sockaddr*)&a, sizeof(a)) < 0 ||
-	    listen(listen_fd, 1) < 0) {
-		LOG_MSG("TELNETCON: cannot listen on 127.0.0.1:%d (%s)", port, strerror(errno));
-		close(listen_fd); listen_fd = -1; return;
+TelnetConsole::TelnetConsole(int port, const std::string& sp, bool bbg)
+	: listen_fd(-1), unix_fd(-1), sockpath(sp), brightbg(bbg), sysop(0), caller(0),
+	  ticks(0), key_wait(0) {
+	if (port > 0) {
+		listen_fd = socket(AF_INET, SOCK_STREAM, 0);
+		if (listen_fd < 0) { LOG_MSG("TELNETCON: socket() failed"); }
+		else {
+			int one = 1;
+			setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+			struct sockaddr_in a;
+			memset(&a, 0, sizeof(a));
+			a.sin_family = AF_INET;
+			a.sin_port = htons((uint16_t)port);
+			a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);   /* localhost only */
+			if (bind(listen_fd, (struct sockaddr*)&a, sizeof(a)) < 0 || listen(listen_fd, 1) < 0) {
+				LOG_MSG("TELNETCON: cannot listen on 127.0.0.1:%d (%s)", port, strerror(errno));
+				close(listen_fd); listen_fd = -1;
+			} else {
+				fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL) | O_NONBLOCK);
+				fcntl(listen_fd, F_SETFD, FD_CLOEXEC);
+				LOG_MSG("TELNETCON: listening on 127.0.0.1:%d", port);
+			}
+		}
 	}
-	fcntl(listen_fd, F_SETFL, fcntl(listen_fd, F_GETFL) | O_NONBLOCK);
-	LOG_MSG("TELNETCON: listening on 127.0.0.1:%d", port);
+	if (!sockpath.empty()) {
+		unix_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+		struct sockaddr_un un;
+		memset(&un, 0, sizeof(un));
+		un.sun_family = AF_UNIX;
+		strncpy(un.sun_path, sockpath.c_str(), sizeof(un.sun_path) - 1);
+		unlink(sockpath.c_str());
+		mode_t old = umask(0177);    /* mode 0600: this user only */
+		if (unix_fd < 0 || bind(unix_fd, (struct sockaddr*)&un, sizeof(un)) < 0 || listen(unix_fd, 1) < 0) {
+			LOG_MSG("TELNETCON: cannot listen on %s (%s)", sockpath.c_str(), strerror(errno));
+			if (unix_fd >= 0) close(unix_fd);
+			unix_fd = -1;
+		} else {
+			fcntl(unix_fd, F_SETFL, fcntl(unix_fd, F_GETFL) | O_NONBLOCK);
+			fcntl(unix_fd, F_SETFD, FD_CLOEXEC);
+			LOG_MSG("TELNETCON: listening on %s", sockpath.c_str());
+		}
+		umask(old);
+	}
+	if (CALLERLINK_Console()) {
+		caller = new TcClient(-1, true);
+		LOG_MSG("TELNETCON: the caller is a console client");
+	}
 }
 
 TelnetConsole::~TelnetConsole() {
-	if (client_fd >= 0) close(client_fd);
+	if (sysop) { if (sysop->fd >= 0) close(sysop->fd); delete sysop; }
+	delete caller;
 	if (listen_fd >= 0) close(listen_fd);
+	if (unix_fd >= 0) { close(unix_fd); unlink(sockpath.c_str()); }
 }
 
-void TelnetConsole::Accept() {
-	if (listen_fd < 0) return;
-	int fd = accept(listen_fd, 0, 0);
+void TelnetConsole::Accept(int lfd) {
+	if (lfd < 0) return;
+	int fd = accept(lfd, 0, 0);
 	if (fd < 0) return;
-	if (client_fd >= 0) close(client_fd);   /* newest connection wins */
-	client_fd = fd;
+	Drop(sysop);                                   /* newest connection wins */
 	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+	fcntl(fd, F_SETFD, FD_CLOEXEC);
 	int one = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-
-	/* IAC WILL ECHO, IAC WILL SGA, IAC DO SGA, IAC DONT LINEMODE
-	   -> puts the client in character-at-a-time mode */
-	static const unsigned char neg[] = {
-		255,251,1, 255,251,3, 255,253,3, 255,254,34
-	};
-	out.assign((const char*)neg, sizeof(neg));
-
-	ts = TS_DATA; after_cr = false; esc.clear();
-	sh_mode = -1; force = true;
+	sysop = new TcClient(fd, false);
+	/* character-at-a-time mode, no local echo (the one telnet implementation) */
+	sysop->out = sysop->codec.Start();
 	LOG_MSG("TELNETCON: client connected");
 }
 
-void TelnetConsole::Disconnect() {
-	if (client_fd >= 0) close(client_fd);
-	client_fd = -1;
-	out.clear();
+void TelnetConsole::Drop(TcClient*& c) {
+	if (!c) return;
+	if (c->fd >= 0) close(c->fd);
+	delete c;
+	c = 0;
 	LOG_MSG("TELNETCON: client disconnected");
 }
 
-void TelnetConsole::Flush() {
-	while (!out.empty() && client_fd >= 0) {
-		ssize_t n = send(client_fd, out.data(), out.size(), MSG_NOSIGNAL);
-		if (n > 0) { out.erase(0, (size_t)n); continue; }
-		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-		Disconnect(); return;
+void TelnetConsole::Flush(TcClient* c) {
+	if (!c) return;
+	if (c->link) {
+		if (!c->out.empty()) { CALLERLINK_ConsoleSend(c->out); c->out.clear(); }
+		if (CALLERLINK_ConsolePending() > (1u << 20)) c->force = true;
+		return;
 	}
-	if (out.size() > (1u << 20)) {   /* client not keeping up: resync */
-		out.clear(); force = true;
+	while (!c->out.empty() && c->fd >= 0) {
+		ssize_t n = send(c->fd, c->out.data(), c->out.size(), MSG_NOSIGNAL);
+		if (n > 0) { c->out.erase(0, (size_t)n); continue; }
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+		Drop(sysop); return;
+	}
+	if (c->out.size() > (1u << 20)) {   /* client not keeping up: resync */
+		c->out.clear(); c->force = true;
 	}
 }
 
 /* ---------------------------------------------------------------- Input -- */
 
-void TelnetConsole::ReadInput() {
+void TelnetConsole::ReadSysop() {
+	if (!sysop) return;
 	uint8_t buf[512];
-	ssize_t n = recv(client_fd, buf, sizeof(buf), 0);
-	if (n == 0) { Disconnect(); return; }
+	ssize_t n = recv(sysop->fd, buf, sizeof(buf), 0);
+	if (n == 0) { Drop(sysop); return; }
 	if (n < 0) {
-		if (errno != EAGAIN && errno != EWOULDBLOCK) Disconnect();
+		if (errno != EAGAIN && errno != EWOULDBLOCK) Drop(sysop);
 		return;
 	}
-	for (ssize_t i = 0; i < n; i++) TelnetByte(buf[i]);
+	std::string data, reply;
+	sysop->codec.Decode(buf, (size_t)n, data, reply);
+	sysop->out += reply;
+	for (size_t i = 0; i < data.size(); i++) InputByte(sysop, (uint8_t)data[i]);
 }
 
-void TelnetConsole::TelnetByte(uint8_t b) {
-	switch (ts) {
-	case TS_DATA:
-		if (b == 255) { ts = TS_IAC; return; }
-		if (after_cr && (b == 0 || b == 10)) { after_cr = false; return; }
-		after_cr = (b == 13);
-		InputByte(b);
-		return;
-	case TS_IAC:
-		if (b == 255)                { ts = TS_DATA; InputByte(255); }
-		else if (b >= 251 && b <= 254) ts = TS_OPT;   /* WILL/WONT/DO/DONT x */
-		else if (b == 250)             ts = TS_SB;
-		else                           ts = TS_DATA;
-		return;
-	case TS_OPT:    ts = TS_DATA; return;
-	case TS_SB:     if (b == 255) ts = TS_SB_IAC; return;
-	case TS_SB_IAC: ts = (b == 240) ? TS_DATA : TS_SB; return;
-	}
-}
-
-void TelnetConsole::InputByte(uint8_t b) {
-	if (esc.empty()) {
-		if (b == 27) { esc = "\x1b"; esc_age = 0; }
+void TelnetConsole::InputByte(TcClient* c, uint8_t b) {
+	if (c->esc.empty()) {
+		if (b == 27) { c->esc = "\x1b"; c->esc_age = 0; }
 		else TypeChar(b, 0);
 		return;
 	}
-	esc += (char)b;
-	esc_age = 0;
-	if (esc.size() == 2) {
+	c->esc += (char)b;
+	c->esc_age = 0;
+	if (c->esc.size() == 2) {
 		if (b == '[' || b == 'O') return;              /* CSI / SS3 */
-		esc.clear();
-		if (b == 27) { Tap(KBD_esc, 0); esc = "\x1b"; }
+		c->esc.clear();
+		if (b == 27) { Tap(KBD_esc, 0); c->esc = "\x1b"; }
 		else TypeChar(b, M_ALT);                       /* ESC x = Alt+x */
 		return;
 	}
-	if (b >= 0x40 && b <= 0x7E) { HandleSeq(); esc.clear(); }
-	else if (esc.size() > 16) esc.clear();
+	if (b >= 0x40 && b <= 0x7E) { HandleSeq(c); c->esc.clear(); }
+	else if (c->esc.size() > 16) c->esc.clear();
 }
 
-void TelnetConsole::HandleSeq() {
+void TelnetConsole::HandleSeq(TcClient* cl) {
+	const std::string& esc = cl->esc;
 	char f = esc[esc.size() - 1];
 	std::string p = esc.substr(2, esc.size() - 3);
 	int p1 = 1, mod = 1;
@@ -348,7 +357,7 @@ void TelnetConsole::TypeChar(uint8_t c, int mods) {
 	for (size_t i = 0; i < sizeof(kSymbols) / sizeof(kSymbols[0]); i++) {
 		if (kSymbols[i].c == (char)c) { Tap(kSymbols[i].k, mods | kSymbols[i].mods); return; }
 	}
-	/* anything else (non-ASCII UTF-8 from the terminal) is ignored */
+	/* anything else (non-ASCII from the terminal) is ignored */
 }
 
 void TelnetConsole::Tap(KBD_KEYS k, int mods) {
@@ -364,86 +373,135 @@ void TelnetConsole::Tap(KBD_KEYS k, int mods) {
 
 /* --------------------------------------------------------------- Screen -- */
 
-void TelnetConsole::SetAttr(uint8_t a) {
-	if (a == last_attr) return;
-	last_attr = a;
+void TelnetConsole::SetAttr(TcClient* c, uint8_t a) {
+	if (a == c->last_attr) return;
+	c->last_attr = a;
 	static const int map[8] = {0,4,2,6,1,5,3,7};   /* DOS -> ANSI colour order */
-	int fg = map[a & 7] + ((a & 8) ? 90 : 30);
-	int bg = map[(a >> 4) & 7];
-	char b[32];
-	if ((a & 0x80) && brightbg)  snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 100);
-	else if (a & 0x80)           snprintf(b, sizeof(b), "\x1b[0;5;%d;%dm", fg, bg + 40);
-	else                         snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 40);
-	out += b;
+	char b[40];
+	if (c->utf8) {
+		int fg = map[a & 7] + ((a & 8) ? 90 : 30);
+		int bg = map[(a >> 4) & 7];
+		if ((a & 0x80) && brightbg)  snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 100);
+		else if (a & 0x80)           snprintf(b, sizeof(b), "\x1b[0;5;%d;%dm", fg, bg + 40);
+		else                         snprintf(b, sizeof(b), "\x1b[0;%d;%dm", fg, bg + 40);
+	} else {
+		/* plain ANSI: bold for bright foreground; bright background is blink,
+		   or the dim colour when bit 7 means bright background */
+		int fg = map[a & 7] + 30;
+		int bg = map[(a >> 4) & 7] + 40;
+		bool blink = (a & 0x80) && !brightbg;
+		snprintf(b, sizeof(b), "\x1b[0;%s%s%d;%dm", (a & 8) ? "1;" : "", blink ? "5;" : "", fg, bg);
+	}
+	c->out += b;
 }
 
-void TelnetConsole::Render() {
-	char b[64];
-	uint8_t mode = real_readb(0x40, 0x49);
-	bool text = (mode <= 3 || mode == 7);
-
+void TelnetConsole::RenderClient(TcClient* c, int mode, bool text, int cols, int rows,
+                                 const std::vector<uint16_t>& cells, int cr, int cc, int vis) {
+	char b[96];
+	if (c->link && !CALLERLINK_TermReady()) return;
+	if (c->link) {
+		c->utf8 = CALLERLINK_Utf8();
+		if (CALLERLINK_TakeRedraw()) c->force = true;
+	}
 	if (!text) {
-		if (mode != sh_mode) {
-			sh_mode = mode;
+		if (c->link && CALLERLINK_Graphics() == "end" && ++c->gfx_frames >= 30)
+			CALLERLINK_End("This program switched to a graphics mode, which can't be shown here.");
+		if (mode != c->sh_mode) {
+			c->sh_mode = mode;
 			snprintf(b, sizeof(b), "\x1b[0m\x1b[2J\x1b[H[graphics mode %02Xh - not shown]", mode);
-			out += b;
-			last_attr = -1;
+			c->out += b;
+			c->last_attr = -1;
 		}
 		return;
 	}
-
-	int cols = real_readw(0x40, 0x4A);
-	int rows = real_readb(0x40, 0x84) + 1;
-	if (cols < 40 || cols > 132) cols = 80;
-	if (rows < 25 || rows > 60)  rows = 25;
-
-	if (mode != sh_mode || cols != sh_cols || rows != sh_rows) {
-		sh_mode = mode; sh_cols = cols; sh_rows = rows;
-		shadow.assign((size_t)(cols * rows), 0);
-		snprintf(b, sizeof(b), "\x1b[8;%d;%dt", rows, cols);   /* xterm resize */
-		out += b;
-		force = true;
+	c->gfx_frames = 0;
+	if (c->link && !c->size_checked) {
+		c->size_checked = true;
+		int tc = CALLERLINK_TermCols(), tr = CALLERLINK_TermRows();
+		if (tc > 0 && tr > 0 && (tc < cols || tr < rows)) {
+			LOG_MSG("TELNETCON: caller's terminal is %dx%d, the screen is %dx%d", tc, tr, cols, rows);
+			snprintf(b, sizeof(b), "\x1b[0m\x1b[2J\x1b[HYour terminal is %dx%d; this program uses %dx%d.\r\n",
+			         tc, tr, cols, rows);
+			c->out += b;
+			c->hold = 60;       /* about 2 seconds */
+		}
 	}
+	if (c->hold) { c->hold--; if (c->hold) return; c->force = true; }
+
+	if (mode != c->sh_mode || cols != c->sh_cols || rows != c->sh_rows) {
+		c->sh_mode = mode; c->sh_cols = cols; c->sh_rows = rows;
+		c->shadow.assign((size_t)(cols * rows), 0);
+		if (c->utf8) {
+			snprintf(b, sizeof(b), "\x1b[8;%d;%dt", rows, cols);   /* xterm resize */
+			c->out += b;
+		}
+		c->force = true;
+	}
+	bool force = c->force;
 	if (force) {
-		out += "\x1b[0m\x1b[2J";
-		last_attr = -1; cur_r = -1; cur_vis = -1;
+		c->out += "\x1b[0m\x1b[2J";
+		c->last_attr = -1; c->cur_r = -1; c->cur_vis = -1;
 	}
-
-	PhysPt base = (mode == 7 ? 0xB0000 : 0xB8000) + real_readw(0x40, 0x4E);
 	int lr = -1, lc = -1;
 	bool drew = false;
-
 	for (int r = 0; r < rows; r++) {
-		for (int c = 0; c < cols; c++) {
-			int i = r * cols + c;
-			uint16_t cell = mem_readw(base + i * 2);
-			if (!force && shadow[i] == cell) continue;
-			if (r != lr || c != lc) {
-				snprintf(b, sizeof(b), "\x1b[%d;%dH", r + 1, c + 1);
-				out += b;
+		for (int col = 0; col < cols; col++) {
+			int i = r * cols + col;
+			uint16_t cell = cells[i];
+			if (!force && c->shadow[i] == cell) continue;
+			c->shadow[i] = cell;
+			/* ansi: writing the last cell would scroll the caller's screen */
+			if (!c->utf8 && r == rows - 1 && col == cols - 1) continue;
+			if (r != lr || col != lc) {
+				snprintf(b, sizeof(b), "\x1b[%d;%dH", r + 1, col + 1);
+				c->out += b;
 			}
-			SetAttr((uint8_t)(cell >> 8));
-			AppendUTF8(out, CP437ToUnicode((uint8_t)(cell & 0xFF)));
-			shadow[i] = cell;
-			lr = r; lc = c + 1;
+			SetAttr(c, (uint8_t)(cell >> 8));
+			uint8_t ch = (uint8_t)(cell & 0xFF);
+			if (c->utf8) d4d::AppendUtf8(c->out, d4d::Cp437ToUnicode(ch));
+			else c->out += (char)AnsiGlyph(ch);
+			lr = r; lc = col + 1;
 			drew = true;
 		}
 	}
-	force = false;
-
-	uint8_t page = real_readb(0x40, 0x62);
-	int cc = real_readb(0x40, 0x50 + page * 2);
-	int cr = real_readb(0x40, 0x51 + page * 2);
-	int vis = (real_readb(0x40, 0x61) & 0x20) ? 0 : 1;
-
-	if (vis != cur_vis) {
-		out += vis ? "\x1b[?25h" : "\x1b[?25l";
-		cur_vis = vis;
+	c->force = false;
+	if (c->utf8 && vis != c->cur_vis) {
+		c->out += vis ? "\x1b[?25h" : "\x1b[?25l";
+		c->cur_vis = vis;
 	}
-	if (drew || cr != cur_r || cc != cur_c) {
+	if (drew || cr != c->cur_r || cc != c->cur_c) {
 		snprintf(b, sizeof(b), "\x1b[%d;%dH", cr + 1, cc + 1);
-		out += b;
-		cur_r = cr; cur_c = cc;
+		c->out += b;
+		c->cur_r = cr; c->cur_c = cc;
+	}
+}
+
+void TelnetConsole::Render() {
+	uint8_t mode = real_readb(0x40, 0x49);
+	bool text = (mode <= 3 || mode == 7);
+	int cols = 80, rows = 25, cr = 0, cc = 0, vis = 1;
+	std::vector<uint16_t> cells;
+	if (text) {
+		cols = real_readw(0x40, 0x4A);
+		rows = real_readb(0x40, 0x84) + 1;
+		if (cols < 40 || cols > 132) cols = 80;
+		if (rows < 25 || rows > 60)  rows = 25;
+		PhysPt base = (mode == 7 ? 0xB0000 : 0xB8000) + real_readw(0x40, 0x4E);
+		cells.resize((size_t)(cols * rows));
+		for (int i = 0; i < cols * rows; i++) cells[i] = mem_readw(base + i * 2);
+		uint8_t page = real_readb(0x40, 0x62);
+		cc = real_readb(0x40, 0x50 + page * 2);
+		cr = real_readb(0x40, 0x51 + page * 2);
+		vis = (real_readb(0x40, 0x61) & 0x20) ? 0 : 1;
+	}
+	/* the sysop always sees the original screen */
+	if (sysop) RenderClient(sysop, mode, text, cols, rows, cells, cr, cc, vis);
+	if (caller) {
+		if (text) {
+			std::vector<uint16_t> view = cells;
+			CALLERLINK_ReplaceCells(&view[0], cols, rows);
+			RenderClient(caller, mode, text, cols, rows, view, cr, cc, vis);
+		} else RenderClient(caller, mode, text, cols, rows, cells, cr, cc, vis);
 	}
 }
 
@@ -451,7 +509,7 @@ void TelnetConsole::Render() {
 
 void TelnetConsole::Tick() {
 	++ticks;
-	if ((ticks & 31) == 0) Accept();
+	if ((ticks & 31) == 0) { Accept(listen_fd); Accept(unix_fd); }
 
 	/* feed queued key events slowly so the 8042 buffer never overflows */
 	if (!keyq.empty() && ++key_wait >= 3) {
@@ -460,16 +518,24 @@ void TelnetConsole::Tick() {
 		keyq.pop_front();
 	}
 	/* a lone ESC with nothing following within ~30ms is the Esc key */
-	if (!esc.empty() && ++esc_age > 30) {
-		if (esc.size() == 1) Tap(KBD_esc, 0);
-		esc.clear();
+	TcClient* cl[2] = { sysop, caller };
+	for (int i = 0; i < 2; i++) {
+		TcClient* c = cl[i];
+		if (c && !c->esc.empty() && ++c->esc_age > 30) {
+			if (c->esc.size() == 1) Tap(KBD_esc, 0);
+			c->esc.clear();
+		}
 	}
-
-	if (client_fd < 0) return;
-	ReadInput();
-	if (client_fd < 0) return;
+	if (sysop) ReadSysop();
+	if (caller) {
+		std::string in;
+		if (CALLERLINK_ConsoleRecv(in))
+			for (size_t i = 0; i < in.size(); i++) InputByte(caller, (uint8_t)in[i]);
+	}
+	if (!sysop && !caller) return;
 	if (ticks % 33 == 0) Render();   /* ~30 fps */
-	Flush();
+	Flush(sysop);
+	Flush(caller);
 }
 
 /* ------------------------------------------------------ DOSBox plumbing -- */
@@ -492,7 +558,7 @@ void TELNETCON_Init(Section* sec) {
 	Section_prop* s = static_cast<Section_prop*>(sec);
 	TELNETCON_Shutdown(sec);
 	if (s->Get_bool("enabled")) {
-		g_console = new TelnetConsole(s->Get_int("port"), s->Get_bool("brightbg"));
+		g_console = new TelnetConsole(s->Get_int("port"), s->Get_string("socket"), s->Get_bool("brightbg"));
 		TIMER_AddTickHandler(&TELNETCON_TickHandler);
 	}
 	sec->AddDestroyFunction(&TELNETCON_Shutdown, true);

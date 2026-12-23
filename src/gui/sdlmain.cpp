@@ -1842,7 +1842,12 @@ static void erasemapperfile() {
 
 
 //extern void UI_Init(void);
+bool DOORSERVER_Main(int argc, char* argv[], int* rc);
+
 int main(int argc, char* argv[]) {
+	/* DOSBox4Doors: server mode and sysop commands, before SDL starts */
+	int d4d_rc;
+	if (DOORSERVER_Main(argc, argv, &d4d_rc)) return d4d_rc;
 	try {
 		CommandLine com_line(argc,argv);
 		Config myconf(&com_line);

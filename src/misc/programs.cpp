@@ -341,6 +341,13 @@ void CONFIG::Run(void) {
 	 * Accepted: without quotes and/or without -set and/or without section *
 	 *           and/or the "=" replaced by a " "                          */
 
+	/* DOSBox4Doors: no setting changes in secure mode (CONFIG -set could open
+	   host ports, e.g. "serial serial2=nullmodem port:7777") */
+	if (control->SecureMode()) {
+		WriteOut(MSG_Get("PROGRAM_CONFIG_SECURE_DISALLOW"));
+		return;
+	}
+
 	if (cmd->FindString("-set",temp_line,true)) { //get all arguments
 		std::string temp2 = "";
 		cmd->GetStringRemain(temp2);//So -set n1 n2=n3 can be used without quotes

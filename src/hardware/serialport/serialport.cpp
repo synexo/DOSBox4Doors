@@ -34,6 +34,7 @@
 #include "serialdummy.h"
 #include "softmodem.h"
 #include "nullmodem.h"
+#include "doorlink.h"
 
 #include "cpu.h"
 
@@ -1232,6 +1233,9 @@ public:
 			// detect the type
 			if (type=="dummy") {
 				serialports[i] = new CSerialDummy (i, &cmd);
+			}
+			else if (type=="doorlink") {	/* DOSBox4Doors caller link */
+				serialports[i] = new CDoorLink (i, &cmd);
 			}
 #ifdef DIRECTSERIAL_AVAILIBLE
 			else if (type=="directserial") {

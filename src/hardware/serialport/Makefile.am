@@ -6,4 +6,5 @@ libserial_a_SOURCES =	directserial.cpp directserial.h \
 						libserial.cpp libserial.h \
 						serialdummy.cpp serialdummy.h serialport.cpp \
 						softmodem.cpp softmodem.h misc_util.cpp misc_util.h \
-						nullmodem.cpp nullmodem.h
+						nullmodem.cpp nullmodem.h \
+						doorlink.cpp doorlink.h
